@@ -1,74 +1,40 @@
 ﻿<Project Sdk="Microsoft.NET.Sdk">
 
     <PropertyGroup>
-        <TargetFramework>netstandard2.1</TargetFramework>
+        <TargetFramework>net10.0</TargetFramework>
         <AssemblyName>BossNotifier</AssemblyName>
         <RootNamespace>BossNotifier</RootNamespace>
         <LangVersion>latest</LangVersion>
-        <Version>1.2.1</Version>
+        <Version>2.0.0</Version>
+        <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+        <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
         <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
     </PropertyGroup>
 
-<ItemGroup>
-    <None Include="custom_bosses.json">
-        <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-</ItemGroup>
-
     <ItemGroup>
-        <Reference Include="Assembly-CSharp">
-            <HintPath>F:\SPT\EscapeFromTarkov_Data\Managed\Assembly-CSharp.dll</HintPath>
-            <Private>false</Private>
-        </Reference>
-        <Reference Include="Comfort">
-            <HintPath>F:\SPT\EscapeFromTarkov_Data\Managed\Comfort.dll</HintPath>
-            <Private>false</Private>
-        </Reference>
-        <Reference Include="UnityEngine">
-            <HintPath>F:\SPT\EscapeFromTarkov_Data\Managed\UnityEngine.dll</HintPath>
-            <Private>false</Private>
-        </Reference>
-        <Reference Include="UnityEngine.CoreModule">
-            <HintPath>F:\SPT\EscapeFromTarkov_Data\Managed\UnityEngine.CoreModule.dll</HintPath>
-            <Private>false</Private>
-        </Reference>
-        <Reference Include="UnityEngine.PhysicsModule">
-            <HintPath>F:\SPT\EscapeFromTarkov_Data\Managed\UnityEngine.PhysicsModule.dll</HintPath>
-            <Private>false</Private>
-        </Reference>
-        <Reference Include="UnityEngine.TextRenderingModule">
-            <HintPath>F:\SPT\EscapeFromTarkov_Data\Managed\UnityEngine.TextRenderingModule.dll</HintPath>
-            <Private>false</Private>
-        </Reference>
-        <Reference Include="BepInEx">
-            <HintPath>F:\SPT\BepInEx\core\BepInEx.dll</HintPath>
-            <Private>false</Private>
-        </Reference>
-        <Reference Include="0Harmony">
-            <HintPath>F:\SPT\BepInEx\core\0Harmony.dll</HintPath>
-            <Private>false</Private>
-        </Reference>
-        <Reference Include="spt-reflection">
-            <HintPath>F:\SPT\BepInEx\plugins\spt\spt-reflection.dll</HintPath>
-            <Private>false</Private>
-        </Reference>
-        <Reference Include="Newtonsoft.Json">
-            <HintPath>F:\SPT\EscapeFromTarkov_Data\Managed\Newtonsoft.Json.dll</HintPath>
-            <Private>false</Private>
-        </Reference>
+        <None Include="custom_bosses.json">
+            <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        </None>
+        <None Include="lang.json">
+            <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
+        </None>
     </ItemGroup>
 
-<Target Name="PostBuild" AfterTargets="Build">
-    <!-- Crea la struttura corretta con sottocartella BossNotifier -->
-    <MakeDir Directories="$(ProjectDir)release\BepInEx\plugins\BossNotifier" />
-    
-    <!-- Copia DLL e JSON nella sottocartella -->
-    <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(ProjectDir)release\BepInEx\plugins\BossNotifier" />
-    <Copy SourceFiles="$(TargetDir)custom_bosses.json" DestinationFolder="$(ProjectDir)release\BepInEx\plugins\BossNotifier" />
-    
-    <!-- Crea ZIP -->
-    <ZipDirectory SourceDirectory="$(ProjectDir)release" DestinationFile="$(ProjectDir)BossNotifier-$(Version).zip" Overwrite="true" />
-    <RemoveDir Directories="$(ProjectDir)release" />
-</Target>
+    <!-- SPT 5.0 (EFT 1.3.5, IL2CPP, BepInEx 6). See wiki: modding/NuGet_Packages -->
+    <ItemGroup>
+        <PackageReference Include="BepInEx.Unity.IL2CPP" Version="6.0.0-be.*" IncludeAssets="compile" PrivateAssets="all" />
+        <PackageReference Include="EscapeFromTushonka.GameLibs" Version="1.3.5.1-*" PrivateAssets="all" />
+        <PackageReference Include="SPTushonka.Modules" Version="5.0.0-pre.*" IncludeAssets="compile" PrivateAssets="all" />
+    </ItemGroup>
+
+    <Target Name="PostBuild" AfterTargets="Build">
+        <MakeDir Directories="$(ProjectDir)release\BepInEx\plugins\BossNotifier" />
+        <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(ProjectDir)release\BepInEx\plugins\BossNotifier" />
+        <Copy SourceFiles="$(TargetDir)custom_bosses.json;$(TargetDir)lang.json" DestinationFolder="$(ProjectDir)release\BepInEx\plugins\BossNotifier" />
+    <!-- Dev deploy: only the DLL, so user-edited custom_bosses.json / lang.json are kept. Fails harmlessly while the game is running. -->
+    <Copy SourceFiles="$(TargetPath)" DestinationFolder="F:\SPT\BepInEx\plugins\BossNotifier" Condition="Exists('F:\SPT\BepInEx\plugins')" ContinueOnError="true" />
+        <ZipDirectory SourceDirectory="$(ProjectDir)release" DestinationFile="$(ProjectDir)BossNotifier-$(Version).zip" Overwrite="true" />
+        <RemoveDir Directories="$(ProjectDir)release" />
+    </Target>
 
 </Project>

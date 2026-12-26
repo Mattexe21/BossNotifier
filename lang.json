@@ -1,0 +1,13 @@
+{
+  "noBosses": "No Bosses Located",
+  "located": "{name} {verb} been located.",
+  "locatedNear": "{name} {verb} been located near {location}.",
+  "eliminated": "{name} {verb} been eliminated. ☠",
+  "detected": "{name} {verb} been detected in your vicinity.",
+  "verbSingular": "has",
+  "verbPlural": "have",
+  "markersToggled": "Boss Markers: {state}",
+  "on": "ON",
+  "off": "OFF",
+  "guard": "Guard"
+}

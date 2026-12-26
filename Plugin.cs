@@ -1,35 +1,48 @@
 ﻿using BepInEx;
-using SPT.Reflection.Patching;
-using SPT.Reflection.Utils;
-using System.Reflection;
-using UnityEngine;
-using EFT.Communications;
-using EFT;
-using System.Collections.Generic;
 using BepInEx.Configuration;
-using Comfort.Common;
 using BepInEx.Logging;
-using System.Text;
-using System;
-using System.IO;
+using BepInEx.Unity.IL2CPP;
+using BepInEx.Unity.IL2CPP.Configuration;
+using Comfort.Common;
+using EFT;
+using EFT.Communications;
 using HarmonyLib;
+using SPTushonka.Reflection.Patching;
+using SPTushonka.Reflection.Utils;
+using System;
+using System.Collections.Generic;
+using System.IO;
 using System.Linq;
-
-
+using System.Reflection;
+using System.Text;
+using System.Text.Json;
+using UnityEngine;
 
 #pragma warning disable IDE0051 // Remove unused private members
 
 namespace BossNotifier
 {
-    [BepInPlugin("Mattexe.BossNotifier", "BossNotifier", "1.2.1")]
+    // SPT 5.0 port (EFT 1.3.5 / IL2CPP / BepInEx 6). Changes vs 1.2.1:
+    //  - BasePlugin/Load, IntPtr constructors on MonoBehaviours, System.Text.Json
+    //  - markers keyed by ProfileId (interop wrappers are not stable dictionary keys)
+    //  - FIX cultists "eliminated" too early: every sectant role now counts toward the group
+    //  - new 1.3.5 bosses (Wedge, Scourge, Killa/Tagilla agro variants)
+    //  - new options: hide marker within distance, guard markers, BTR, detection range,
+    //    name drawn above the symbol, translatable texts (lang.json)
+    [BepInPlugin("Mattexe.BossNotifier", "BossNotifier", "2.0.0")]
+    [BepInDependency("com.sptushonka.core")]
     [BepInDependency("com.fika.core", BepInDependency.DependencyFlags.SoftDependency)]
-    public class BossNotifierPlugin : BaseUnityPlugin
+    public class BossNotifierPlugin : BasePlugin
     {
+        public const string GuardsGroup = "__guards";
+
         public static PropertyInfo FikaClientTypeProperty;
 
         // Configuration entries - General
         public static ConfigEntry<KeyboardShortcut> showBossesKeyCode;
         public static ConfigEntry<bool> showNotificationsOnRaidStart;
+        public static ConfigEntry<int> detectionRange;
+        public static ConfigEntry<bool> trackBtr;
 
         // Configuration entries - Intel Center
         public static ConfigEntry<int> intelCenterUnlockLevel;
@@ -44,38 +57,46 @@ namespace BossNotifier
         public static ConfigEntry<bool> showBossName;
         public static ConfigEntry<bool> showDistance;
         public static ConfigEntry<int> fontSize;
-        public static ConfigEntry<float> markerBaseScale;
-        public static ConfigEntry<float> markerMaxScale;
         public static ConfigEntry<int> visibilityDistance;
+        public static ConfigEntry<int> hideWithinDistance;
         public static ConfigEntry<Color> markerColor;
+        public static ConfigEntry<bool> showGuardMarkers;
+        public static ConfigEntry<Color> guardMarkerColor;
 
         private static ManualLogSource logger;
+        public static LangStrings Lang = new LangStrings();
 
         public static event Action OnPluginAwake;
         public static event Action OnRaidStarted;
         public static event Action<string> OnBossDied;
         public static event Action OnRaidEnded;
 
-        // Methods to invoke events (called from BossNotifierMono)
         public static void InvokeOnRaidStarted() => OnRaidStarted?.Invoke();
         public static void InvokeOnBossDied(string bossName) => OnBossDied?.Invoke(bossName);
         public static void InvokeOnRaidEnded() => OnRaidEnded?.Invoke();
 
-        // Logging methods
-        public static void Log(LogLevel level, string msg)
+        public static void LogAt(LogLevel level, string msg)
         {
-            logger.Log(level, msg);
+            logger?.Log(level, msg);
         }
 
-        // Dictionary mapping boss types to names
+        // Boss types -> names (group name used in notifications)
         public static readonly Dictionary<WildSpawnType, string> bossNames = new Dictionary<WildSpawnType, string>() {
             { WildSpawnType.bossBully, "Reshala" },
             { WildSpawnType.bossKnight, "Knight" },
             { WildSpawnType.followerBigPipe, "Big Pipe" },
             { WildSpawnType.followerBirdEye, "Birdeye" },
+            // FIX: only the priest used to be tracked, so killing him reported the whole group as
+            // eliminated while warriors were still alive. Every sectant role now counts.
             { WildSpawnType.sectantPriest, "Cultists" },
+            { WildSpawnType.sectantWarrior, "Cultists" },
+            { WildSpawnType.sectantPredvestnik, "Cultists" },
+            { WildSpawnType.sectantPrizrak, "Cultists" },
+            { WildSpawnType.sectantOni, "Cultists" },
             { WildSpawnType.bossTagilla, "Tagilla" },
+            { WildSpawnType.bossTagillaAgro, "Tagilla" },
             { WildSpawnType.bossKilla, "Killa" },
+            { WildSpawnType.bossKillaAgro, "Killa" },
             { WildSpawnType.bossZryachiy, "Zryachiy" },
             { WildSpawnType.bossGluhar, "Glukhar" },
             { WildSpawnType.bossSanitar, "Sanitar" },
@@ -87,54 +108,51 @@ namespace BossNotifier
             { WildSpawnType.exUsec, "Rogues" },
             { WildSpawnType.bossKolontay, "Kollontay" },
             { WildSpawnType.bossPartisan, "Partisan" },
+            // New in EFT 1.3.5
+            { WildSpawnType.bossWedge, "Wedge" },
+            { WildSpawnType.bossWedgeLab, "Wedge" },
+            { WildSpawnType.bossScourgeEventLab, "Scourge" },
+            { WildSpawnType.followerScourgeEventLab, "Scourge" },
             { (WildSpawnType)4206927, "Punisher" },
             { (WildSpawnType)199, "Legion" },
         };
 
         // Custom boss configuration
         public static CustomBossConfig customBossConfig;
-        public static Dictionary<int, string> customBossLookup = new Dictionary<int, string>(); // ID -> groupName (for notifications)
-        public static Dictionary<int, string> customBossDisplayNames = new Dictionary<int, string>(); // ID -> displayName (for markers)
-        public static HashSet<string> customBossGroups = new HashSet<string>(); // All custom group names
+        public static Dictionary<int, string> customBossLookup = new Dictionary<int, string>();       // ID -> groupName
+        public static Dictionary<int, string> customBossDisplayNames = new Dictionary<int, string>(); // ID -> displayName
+        public static HashSet<string> customBossGroups = new HashSet<string>();
 
-        // Custom group marker settings (created dynamically based on installed mods)
         public static Dictionary<string, ConfigEntry<string>> customGroupMarkerCharacters = new Dictionary<string, ConfigEntry<string>>();
         public static Dictionary<string, ConfigEntry<Color>> customGroupMarkerColors = new Dictionary<string, ConfigEntry<Color>>();
-        public static HashSet<string> loadedCustomMods = new HashSet<string>(); // Track which mods are installed
+        public static HashSet<string> loadedCustomMods = new HashSet<string>();
 
-        // Per-group counters for "all members eliminated" check on plural vanilla bosses (Cultists,
-        // Blood Hounds, Crazy Scavs, Rogues) and custom groups. Reset between raids.
+        // Per-group counters for the "all members eliminated" check. Reset between raids.
         public static Dictionary<string, int> groupSeenCount = new Dictionary<string, int>();
         public static Dictionary<string, int> groupDeadCount = new Dictionary<string, int>();
 
-        // A plural/custom group is "eliminated" only when at least one member was seen and all seen members died.
-        // Avoids false-positive "X eliminated" when no members spawned yet (group could spawn later).
         public static bool IsGroupFullyEliminated(string groupName)
         {
-            int seen;
-            if (!groupSeenCount.TryGetValue(groupName, out seen) || seen == 0) return false;
-            int dead;
-            groupDeadCount.TryGetValue(groupName, out dead);
+            if (!groupSeenCount.TryGetValue(groupName, out int seen) || seen == 0) return false;
+            groupDeadCount.TryGetValue(groupName, out int dead);
             return dead >= seen;
         }
 
-        // Set of plural boss names
         public static HashSet<string> pluralBosses = new HashSet<string>() {
             "Goons",
             "Cultists",
             "Blood Hounds",
             "Crazy Scavs",
             "Rogues",
+            "Scourge",
         };
 
-        // Goons members (for grouping)
         public static readonly HashSet<string> goonMembers = new HashSet<string>() {
             "Knight",
             "Big Pipe",
             "Birdeye",
         };
 
-        // Dictionary mapping zone IDs to names
         public static readonly Dictionary<string, string> zoneNames = new Dictionary<string, string>() {
             // === CUSTOMS ===
             {"ZoneBrige", "Bridge" },
@@ -254,274 +272,268 @@ namespace BossNotifier
             {"ZoneDepo", "Depot" },
         };
 
-        private void Awake()
-        {
-            logger = Logger;
+        public static string PluginFolder;
 
-            // Namespace moved from Fika.Core.Coop.Utils -> Fika.Core.Main.Utils, and the host/client
-            // indicator became the "ClientType" property (EClientType.Host == 2) instead of a
-            // "MatchingType" field.
+        public override void Load()
+        {
+            logger = Log;
+            PluginFolder = ResolvePluginFolder();
+
+            // Fika soft dependency: unchanged from 1.2.1 (not tested on SPT 5.0).
             Type FikaUtilExternalType = Type.GetType("Fika.Core.Main.Utils.FikaBackendUtils, Fika.Core", false);
             if (FikaUtilExternalType != null)
             {
                 FikaClientTypeProperty = AccessTools.Property(FikaUtilExternalType, "ClientType");
             }
 
-            // Initialize configuration entries - General
-            showBossesKeyCode = Config.Bind("1. General", "Keyboard Shortcut", new KeyboardShortcut(KeyCode.O), "Key to show boss notifications.");
+            // General
+            showBossesKeyCode = Config.Bind("1. General", "Keyboard Shortcut", new KeyboardShortcut(KeyCode.O),
+                "Key to show boss notifications. Set it to None to disable the hotkey.");
             showNotificationsOnRaidStart = Config.Bind("1. General", "Show Bosses on Raid Start", true, "Show boss notifications on raid start.");
+            detectionRange = Config.Bind("1. General", "Detection Range", 0,
+                new ConfigDescription("Send the 'detected in your vicinity' notification only once a boss is within this many meters of you. 0 = as soon as it spawns, anywhere on the map.",
+                new AcceptableValueRange<int>(0, 500)));
+            trackBtr = Config.Bind("1. General", "Track BTR", false, "Also report the BTR (located/eliminated) and give it a marker.");
 
-            // Initialize configuration entries - Intel Center
+            // Intel Center
             intelCenterUnlockLevel = Config.Bind("2. Intel Center Unlocks (4 means Disabled)", "1. Intel Center Level Requirement", 0,
                 new ConfigDescription("Level to unlock plain notifications at.",
                 new AcceptableValueRange<int>(0, 4)));
-
             intelCenterLocationUnlockLevel = Config.Bind("2. Intel Center Unlocks (4 means Disabled)", "2. Intel Center Location Level Requirement", 0,
                 new ConfigDescription("Unlocks showing boss spawn location in notification.",
                 new AcceptableValueRange<int>(0, 4)));
-
             intelCenterDetectedUnlockLevel = Config.Bind("2. Intel Center Unlocks (4 means Disabled)", "3. Intel Center Detection Requirement", 0,
                 new ConfigDescription("Unlocks showing boss detected notification. (When you get near a boss)",
                 new AcceptableValueRange<int>(0, 4)));
 
-            // Initialize configuration entries - Markers
+            // Markers
             enableMarkers = Config.Bind("3. Boss Markers", "1. Enable Markers", true, "Show 3D markers above boss heads.");
-
-            toggleMarkersKey = Config.Bind("3. Boss Markers", "2. Toggle Markers Key", new KeyboardShortcut(KeyCode.P), "Key to toggle marker visibility.");
-
+            toggleMarkersKey = Config.Bind("3. Boss Markers", "2. Toggle Markers Key", new KeyboardShortcut(KeyCode.P),
+                "Key to toggle marker visibility. Set it to None to disable the hotkey.");
             showThroughWalls = Config.Bind("3. Boss Markers", "3. Show Through Walls", true, "If enabled, markers are visible through walls. If disabled, markers only show when you have line of sight to the boss.");
-
             markerCharacter = Config.Bind("3. Boss Markers", "4. Marker Character", "▼",
                 new ConfigDescription("Character to display as marker.",
                 new AcceptableValueList<string>("▼", "▽", "↓", "●", "◆", "★", "☠", "◉", "▲")));
-
             showBossName = Config.Bind("3. Boss Markers", "5. Show Boss Name", true, "Show boss name on marker.");
-
             showDistance = Config.Bind("3. Boss Markers", "6. Show Distance", true, "Show distance to boss on marker.");
-
             fontSize = Config.Bind("3. Boss Markers", "7. Marker Size", 64,
                 new ConfigDescription("Font size of the marker.",
                 new AcceptableValueRange<int>(32, 128)));
-
-            markerBaseScale = Config.Bind("3. Boss Markers", "8. Base Scale", 0.04f,
-                new ConfigDescription("Base scale of markers.",
-                new AcceptableValueRange<float>(0.01f, 0.2f)));
-
-            markerMaxScale = Config.Bind("3. Boss Markers", "9. Max Scale", 0.3f,
-                new ConfigDescription("Maximum scale at far distances.",
-                new AcceptableValueRange<float>(0.1f, 1f)));
-
             visibilityDistance = Config.Bind("3. Boss Markers", "10. Visibility Distance", 200,
                 new ConfigDescription("Maximum distance (meters) to show markers.",
                 new AcceptableValueRange<int>(50, 500)));
-
             markerColor = Config.Bind("3. Boss Markers", "11. Marker Color", new Color(1f, 0f, 0f, 1f), "Color of boss markers (red by default).");
+            hideWithinDistance = Config.Bind("3. Boss Markers", "12. Hide Within Distance", 0,
+                new ConfigDescription("Hide a marker once its boss is closer than this many meters, so you know roughly where bosses are without seeing every move up close. 0 = never hide.",
+                new AcceptableValueRange<int>(0, 150)));
+            showGuardMarkers = Config.Bind("3. Boss Markers", "13. Show Guard Markers", false, "Also put a marker on boss guards (followers). Guards never appear in notifications.");
+            guardMarkerColor = Config.Bind("3. Boss Markers", "14. Guard Marker Color", new Color(1f, 0.55f, 0f, 1f), "Color of guard markers.");
 
-
+            LoadLang();
             LoadCustomBossConfig();
-            // Enable patches
+
             new BossLocationSpawnPatch().Enable();
             new NewGamePatch().Enable();
             new BotBossPatch().Enable();
 
-            // Subscribe to config changes
             Config.SettingChanged += Config_SettingChanged;
 
-            Logger.LogInfo($"Plugin BossNotifier v1.2.1 is loaded!");
-
-            // Invoke event for addon to hook into
+            Log.LogInfo("Plugin BossNotifier v2.0.0 is loaded!");
             OnPluginAwake?.Invoke();
         }
 
-        // Event handler for configuration changes
+        private static string ResolvePluginFolder()
+        {
+            string location = Assembly.GetExecutingAssembly().Location;
+            if (!string.IsNullOrEmpty(location)) return Path.GetDirectoryName(location);
+            return Path.Combine(BepInEx.Paths.PluginPath, "BossNotifier");
+        }
+
         private void Config_SettingChanged(object sender, SettingChangedEventArgs e)
         {
-            ConfigEntryBase changedSetting = e.ChangedSetting;
-
-            // If player is in a raid, reset their notifications to reflect changes
-            if (BossNotifierMono.Instance) BossNotifierMono.Instance.GenerateBossNotifications();
+            if (BossNotifierMono.Instance != null) BossNotifierMono.Instance.GenerateBossNotifications();
         }
 
-        // Get boss name by type (for notifications - returns group name for custom bosses)
+        // Group name for notifications; null when the role is not tracked.
         public static string GetBossName(WildSpawnType type)
         {
-            // Check vanilla bosses first
-            if (bossNames.ContainsKey(type)) return bossNames[type];
-
-            // Check custom bosses - return group name
-            int typeId = (int)type;
-            if (customBossLookup.ContainsKey(typeId)) return customBossLookup[typeId];
-
+            if (type == WildSpawnType.shooterBTR) return trackBtr.Value ? "BTR" : null;
+            if (bossNames.TryGetValue(type, out var name)) return name;
+            if (customBossLookup.TryGetValue((int)type, out var group)) return group;
             return null;
         }
 
-        // Get boss display name for markers (individual role name)
+        // Individual name for markers.
         public static string GetBossDisplayName(WildSpawnType type)
         {
-            // Check vanilla bosses first - they use their normal name
-            if (bossNames.ContainsKey(type)) return bossNames[type];
-
-            // Check custom bosses - use individual display name
-            int typeId = (int)type;
-            if (customBossDisplayNames.ContainsKey(typeId)) return customBossDisplayNames[typeId];
-
+            if (type == WildSpawnType.shooterBTR) return trackBtr.Value ? "BTR" : null;
+            if (bossNames.TryGetValue(type, out var name)) return name;
+            if (customBossDisplayNames.TryGetValue((int)type, out var display)) return display;
             return null;
         }
 
-        // Get marker character for a specific group (custom groups have their own settings)
+        public static bool IsBoss(WildSpawnType type) => GetBossName(type) != null;
+
+        // Boss guards: every follower role that is not itself tracked as a boss
+        // (Big Pipe / Birdeye / Scourge follower are bosses here).
+        public static bool IsGuard(WildSpawnType type)
+        {
+            if (IsBoss(type)) return false;
+            return type.ToString().StartsWith("follower", StringComparison.Ordinal);
+        }
+
         public static string GetMarkerCharacter(string groupName)
         {
-            if (customGroupMarkerCharacters.ContainsKey(groupName))
-                return customGroupMarkerCharacters[groupName].Value;
-
-            return markerCharacter.Value; // Default to vanilla setting
+            if (customGroupMarkerCharacters.TryGetValue(groupName, out var entry)) return entry.Value;
+            return markerCharacter.Value;
         }
 
-        // Get marker color for a specific group (custom groups have their own settings)
         public static Color GetMarkerColor(string groupName)
         {
-            if (customGroupMarkerColors.ContainsKey(groupName))
-                return customGroupMarkerColors[groupName].Value;
-
-            return markerColor.Value; // Default to vanilla setting
+            if (groupName == GuardsGroup) return guardMarkerColor.Value;
+            if (customGroupMarkerColors.TryGetValue(groupName, out var entry)) return entry.Value;
+            return markerColor.Value;
         }
 
-        // Check if a WildSpawnType is a boss
-        public static bool IsBoss(WildSpawnType type)
+        public static string Verb(string bossName) => pluralBosses.Contains(bossName) ? Lang.verbPlural : Lang.verbSingular;
+
+        public static string Format(string template, string name = "", string location = "", string state = "")
         {
-            // Check vanilla bosses
-            if (bossNames.ContainsKey(type)) return true;
-
-            // Check custom bosses
-            int typeId = (int)type;
-            return customBossLookup.ContainsKey(typeId);
+            return template
+                .Replace("{name}", name)
+                .Replace("{verb}", Verb(name))
+                .Replace("{location}", location)
+                .Replace("{state}", state);
         }
 
-        // Get zone name by ID
         public static string GetZoneName(string zoneId)
         {
-            if (zoneNames.ContainsKey(zoneId)) return zoneNames[zoneId];
+            if (zoneNames.TryGetValue(zoneId, out var known)) return known;
 
             string location = zoneId.Replace("Bot", "").Replace("Zone", "");
             StringBuilder sb = new StringBuilder();
-
             for (int i = 0; i < location.Length; i++)
             {
                 char c = location[i];
                 if (char.IsUpper(c) && i != 0 && i < location.Length - 1 && !char.IsUpper(location[i + 1]) && !char.IsDigit(location[i + 1]))
                 {
-                    sb.Append(" ");
+                    sb.Append(' ');
                 }
                 sb.Append(c);
             }
             return sb.ToString().Replace("_", " ").Trim();
         }
 
-        // Check if a BepInEx plugin is loaded
-        private bool IsPluginLoaded(string pluginGUID)
+        private static bool IsPluginLoaded(string pluginGUID)
         {
-            if (string.IsNullOrEmpty(pluginGUID)) return true; // No GUID = always load
-            return BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey(pluginGUID);
+            if (string.IsNullOrEmpty(pluginGUID)) return true;
+            return IL2CPPChainloader.Instance.Plugins.ContainsKey(pluginGUID);
         }
 
-        // Default colors for custom groups
         private static readonly Dictionary<string, Color> defaultGroupColors = new Dictionary<string, Color>()
         {
-            { "RUAF", new Color(0.2f, 0.6f, 0.2f, 1f) },           // Green
-            { "UNTAR", new Color(0.3f, 0.5f, 1f, 1f) },            // Blue
-            { "Black Division", new Color(0.1f, 0.1f, 0.1f, 1f) }  // Dark gray/black
+            { "RUAF", new Color(0.2f, 0.6f, 0.2f, 1f) },
+            { "UNTAR", new Color(0.3f, 0.5f, 1f, 1f) },
+            { "Black Division", new Color(0.1f, 0.1f, 0.1f, 1f) }
         };
 
-        private void LoadCustomBossConfig()
+        private static readonly JsonSerializerOptions JsonOptions = new JsonSerializerOptions
         {
-            string pluginFolder = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
-            string configPath = Path.Combine(pluginFolder, "custom_bosses.json");
+            PropertyNameCaseInsensitive = true,
+            ReadCommentHandling = JsonCommentHandling.Skip,
+            AllowTrailingCommas = true,
+        };
 
+        private void LoadLang()
+        {
+            string path = Path.Combine(PluginFolder, "lang.json");
             try
             {
-                if (File.Exists(configPath))
+                if (File.Exists(path))
                 {
-                    string json = File.ReadAllText(configPath);
-                    customBossConfig = Newtonsoft.Json.JsonConvert.DeserializeObject<CustomBossConfig>(json);
-
-                    if (customBossConfig?.customBossGroups != null)
-                    {
-                        int loadedGroups = 0;
-                        int sectionIndex = 4; // Start at 4 (after "3. Boss Markers")
-
-                        foreach (var group in customBossConfig.customBossGroups)
-                        {
-                            // Check if the mod is installed
-                            if (!IsPluginLoaded(group.pluginGUID))
-                            {
-                                Logger.LogInfo($"Skipping {group.groupName} - mod not installed (GUID: {group.pluginGUID})");
-                                continue;
-                            }
-
-                            Logger.LogInfo($"Mod detected: {group.groupName} (GUID: {group.pluginGUID})");
-                            loadedCustomMods.Add(group.groupName);
-
-                            // Add to lookup dictionaries
-                            foreach (var member in group.members)
-                            {
-                                customBossLookup[member.id] = group.groupName;
-                                customBossDisplayNames[member.id] = member.displayName;
-                            }
-
-                            // Track group names
-                            customBossGroups.Add(group.groupName);
-
-                            // Add to pluralBosses if needed
-                            if (group.isPlural)
-                            {
-                                pluralBosses.Add(group.groupName);
-                            }
-
-                            // Create config entries for this group
-                            string sectionName = $"{sectionIndex}. {group.groupName} Markers";
-
-                            // Get default color for this group
-                            Color defaultColor = defaultGroupColors.ContainsKey(group.groupName)
-                                ? defaultGroupColors[group.groupName]
-                                : new Color(1f, 0.5f, 0f, 1f); // Orange fallback
-
-                            customGroupMarkerCharacters[group.groupName] = Config.Bind(
-                                sectionName,
-                                "Marker Character",
-                                "▼",
-                                new ConfigDescription($"Character to display as marker for {group.groupName}.",
-                                new AcceptableValueList<string>("▼", "▽", "↓", "●", "◆", "★", "☠", "◉", "▲")));
-
-                            customGroupMarkerColors[group.groupName] = Config.Bind(
-                                sectionName,
-                                "Marker Color",
-                                defaultColor,
-                                $"Color of {group.groupName} markers.");
-
-                            loadedGroups++;
-                            sectionIndex++;
-                        }
-
-                        Logger.LogInfo($"Loaded {loadedGroups} custom boss groups with {customBossLookup.Count} total IDs");
-                    }
-                }
-                else
-                {
-                    Logger.LogWarning($"Custom boss config not found at: {configPath}");
+                    Lang = JsonSerializer.Deserialize<LangStrings>(File.ReadAllText(path), JsonOptions) ?? new LangStrings();
+                    Log.LogInfo("Loaded texts from lang.json");
                 }
             }
             catch (Exception ex)
             {
-                Logger.LogError($"Failed to load custom boss config: {ex.Message}");
+                Log.LogError($"Failed to read lang.json, using English: {ex.Message}");
+                Lang = new LangStrings();
+            }
+        }
+
+        private void LoadCustomBossConfig()
+        {
+            string configPath = Path.Combine(PluginFolder, "custom_bosses.json");
+
+            try
+            {
+                if (!File.Exists(configPath))
+                {
+                    Log.LogWarning($"Custom boss config not found at: {configPath}");
+                    return;
+                }
+
+                customBossConfig = JsonSerializer.Deserialize<CustomBossConfig>(File.ReadAllText(configPath), JsonOptions);
+                if (customBossConfig?.customBossGroups == null) return;
+
+                int loadedGroups = 0;
+                int sectionIndex = 4; // after "3. Boss Markers"
+
+                foreach (var group in customBossConfig.customBossGroups)
+                {
+                    if (!IsPluginLoaded(group.pluginGUID))
+                    {
+                        Log.LogInfo($"Skipping {group.groupName} - mod not installed (GUID: {group.pluginGUID})");
+                        continue;
+                    }
+
+                    Log.LogInfo($"Mod detected: {group.groupName} (GUID: {group.pluginGUID})");
+                    loadedCustomMods.Add(group.groupName);
+
+                    foreach (var member in group.members ?? new List<CustomBossMember>())
+                    {
+                        customBossLookup[member.id] = group.groupName;
+                        customBossDisplayNames[member.id] = member.displayName;
+                    }
+
+                    customBossGroups.Add(group.groupName);
+                    if (group.isPlural) pluralBosses.Add(group.groupName);
+
+                    string sectionName = $"{sectionIndex}. {group.groupName} Markers";
+                    Color defaultColor = defaultGroupColors.TryGetValue(group.groupName, out var c) ? c : new Color(1f, 0.5f, 0f, 1f);
+
+                    customGroupMarkerCharacters[group.groupName] = Config.Bind(
+                        sectionName,
+                        "Marker Character",
+                        "▼",
+                        new ConfigDescription($"Character to display as marker for {group.groupName}.",
+                        new AcceptableValueList<string>("▼", "▽", "↓", "●", "◆", "★", "☠", "◉", "▲")));
+
+                    customGroupMarkerColors[group.groupName] = Config.Bind(
+                        sectionName,
+                        "Marker Color",
+                        defaultColor,
+                        $"Color of {group.groupName} markers.");
+
+                    loadedGroups++;
+                    sectionIndex++;
+                }
+
+                Log.LogInfo($"Loaded {loadedGroups} custom boss groups with {customBossLookup.Count} total IDs");
+            }
+            catch (Exception ex)
+            {
+                Log.LogError($"Failed to load custom boss config: {ex.Message}");
             }
         }
     }
 
     #region Patches
-    // Patch for tracking boss location spawns
+    // Tracks bosses the location schedules at raid start
     public class BossLocationSpawnPatch : ModulePatch
     {
-        protected override MethodBase GetTargetMethod() => typeof(BossLocationSpawn).GetMethod("Init");
+        protected override MethodBase GetTargetMethod() => AccessTools.Method(typeof(BossLocationSpawn), nameof(BossLocationSpawn.Init));
 
         public static Dictionary<string, string> bossesInRaid = new Dictionary<string, string>();
 
@@ -529,21 +541,14 @@ namespace BossNotifier
         {
             if (location == null)
             {
-                Logger.LogError("Tried to add boss with null location.");
+                BossNotifierPlugin.LogAt(LogLevel.Error, "Tried to add boss with null location.");
                 return;
             }
-            if (bossesInRaid.ContainsKey(boss))
+            if (bossesInRaid.TryGetValue(boss, out var existing))
             {
-                if (!bossesInRaid[boss].Contains(location) && !location.Equals(""))
+                if (!existing.Contains(location) && !location.Equals(""))
                 {
-                    if (bossesInRaid[boss].Equals(""))
-                    {
-                        bossesInRaid[boss] = location;
-                    }
-                    else
-                    {
-                        bossesInRaid[boss] += ", " + location;
-                    }
+                    bossesInRaid[boss] = existing.Equals("") ? location : existing + ", " + location;
                 }
             }
             else
@@ -555,88 +560,86 @@ namespace BossNotifier
         [PatchPostfix]
         private static void PatchPostfix(BossLocationSpawn __instance)
         {
-            if (__instance.ShallSpawn)
-            {
-                // Custom mods (RUAF / UNTAR / Black Division) inject BossLocationSpawn entries
-                // with delays, random timing, BossChance < 100, or trigger conditions. ShallSpawn
-                // is true at raid start but the bots may spawn minutes later, only on a trigger,
-                // or never. Skip them here and let OnPersonAdd / BotBossPatch register them once
-                // they actually spawn into the world.
-                if (BossNotifierPlugin.customBossLookup.ContainsKey((int)__instance.BossType)) return;
+            if (!__instance.ShallSpawn) return;
 
-                string name = BossNotifierPlugin.GetBossName(__instance.BossType);
-                if (name == null) return;
+            // Custom mods inject BossLocationSpawn entries with delays, random timing or triggers.
+            // Skip them here; OnPersonAdd / BotBossPatch register them once they really spawn.
+            if (BossNotifierPlugin.customBossLookup.ContainsKey((int)__instance.BossType)) return;
 
-                string location = BossNotifierPlugin.GetZoneName(__instance.BornZone);
+            string name = BossNotifierPlugin.GetBossName(__instance.BossType);
+            if (name == null) return;
 
-                BossNotifierPlugin.Log(LogLevel.Info, $"Boss {name} @ zone {__instance.BornZone} translated to {(location == null ? __instance.BornZone.Replace("Bot", "").Replace("Zone", "") : location)}");
+            string bornZone = __instance.BornZone ?? "";
+            string location = BossNotifierPlugin.GetZoneName(bornZone);
 
-                if (location == null)
-                {
-                    TryAddBoss(name, __instance.BornZone.Replace("Bot", "").Replace("Zone", ""));
-                }
-                else if (location.Equals(""))
-                {
-                    TryAddBoss(name, "");
-                }
-                else
-                {
-                    TryAddBoss(name, location);
-                }
-            }
+            BossNotifierPlugin.LogAt(LogLevel.Info, $"Boss {name} @ zone {bornZone} translated to {location}");
+            TryAddBoss(name, location ?? bornZone.Replace("Bot", "").Replace("Zone", ""));
         }
     }
 
-    // Patch for tracking live boss spawns
+    // Tracks live boss spawns
     public class BotBossPatch : ModulePatch
     {
-        protected override MethodBase GetTargetMethod() => typeof(BotBoss).GetConstructors()[0];
+        // IL2CPP: interop classes also have an (IntPtr) wrapper constructor, which the game never
+        // calls. Pick the real game constructor instead of GetConstructors()[0].
+        protected override MethodBase GetTargetMethod() => typeof(BotBoss).GetConstructors()
+            .First(c => c.GetParameters().Length > 0 && !(c.GetParameters().Length == 1 && c.GetParameters()[0].ParameterType == typeof(IntPtr)));
 
         public static HashSet<string> spawnedBosses = new HashSet<string>();
         public static HashSet<string> deadBosses = new HashSet<string>();
-        public static HashSet<string> vicinityNotificationsSent = new HashSet<string>(); // FIX: Track sent notifications
+        public static HashSet<string> vicinityNotificationsSent = new HashSet<string>();
         public static Queue<string> vicinityNotifications = new Queue<string>();
+
+        // Detections waiting for the boss to come within the configured range.
+        public static List<(string notifName, Player player)> pendingDetections = new List<(string, Player)>();
 
         [PatchPostfix]
         private static void PatchPostfix(BotBoss __instance)
         {
-            WildSpawnType role = __instance.Owner.Profile.Info.Settings.Role;
+            var owner = __instance.Owner;
+            if (owner == null) return;
+
+            WildSpawnType role = owner.Profile.Info.Settings.Role;
             string name = BossNotifierPlugin.GetBossName(role);
             if (name == null) return;
 
-            Vector3 positionVector = __instance.Player().Position;
-            string position = $"{(int)positionVector.x}, {(int)positionVector.y}, {(int)positionVector.z}";
-            BossNotifierPlugin.Log(LogLevel.Info, $"{name} has spawned at {position} on {Singleton<GameWorld>.Instance.LocationId}");
+            Player bossPlayer = owner.GetPlayer;
+            if (bossPlayer != null)
+            {
+                Vector3 p = bossPlayer.Position;
+                BossNotifierPlugin.LogAt(LogLevel.Info, $"{name} has spawned at {(int)p.x}, {(int)p.y}, {(int)p.z} on {Singleton<GameWorld>.Instance.LocationId}");
+            }
 
             spawnedBosses.Add(name);
 
-            // Fallback: register the boss in bossesInRaid if BossLocationSpawn.Init didn't.
-            // Hits two cases: custom mod bosses spawned dynamically (RUAF/UNTAR/Black Division),
-            // and Fika clients that haven't received the sync packet yet.
+            // Fallback: register the boss if BossLocationSpawn.Init didn't (custom mod bosses spawned
+            // dynamically, or bosses that spawn later in the raid).
             if (!BossLocationSpawnPatch.bossesInRaid.ContainsKey(name))
             {
                 BossLocationSpawnPatch.bossesInRaid[name] = "";
-                BossNotifierPlugin.Log(LogLevel.Info, $"Registered {name} in bossesInRaid via spawn fallback");
+                BossNotifierPlugin.LogAt(LogLevel.Info, $"Registered {name} in bossesInRaid via spawn fallback");
                 if (BossNotifierMono.Instance != null) BossNotifierMono.Instance.GenerateBossNotifications();
             }
 
-            // Use "Goons" for vicinity notification if it's a goon member
             string notifName = BossNotifierPlugin.goonMembers.Contains(name) ? "Goons" : name;
+            if (vicinityNotificationsSent.Contains(notifName)) return;
 
-            // FIX: Only send one vicinity notification per boss/group
-            if (!vicinityNotificationsSent.Contains(notifName))
+            if (BossNotifierPlugin.detectionRange.Value > 0 && bossPlayer != null)
             {
-                vicinityNotificationsSent.Add(notifName);
-                bool isPlural = BossNotifierPlugin.pluralBosses.Contains(notifName);
-                vicinityNotifications.Enqueue($"{notifName} {(isPlural ? "have" : "has")} been detected in your vicinity.");
+                // Wait until the boss is within range (checked every frame in BossNotifierMono).
+                if (!pendingDetections.Any(d => d.notifName == notifName)) pendingDetections.Add((notifName, bossPlayer));
+                return;
             }
+
+            vicinityNotificationsSent.Add(notifName);
+            vicinityNotifications.Enqueue(BossNotifierPlugin.Format(BossNotifierPlugin.Lang.detected, notifName));
         }
     }
 
-    // Patch for hooking when a raid is started
+    // Raid start
     internal class NewGamePatch : ModulePatch
     {
-        protected override MethodBase GetTargetMethod() => typeof(GameWorld).GetMethod("OnGameStarted");
+        protected override MethodBase GetTargetMethod() => AccessTools.Method(typeof(GameWorld), nameof(GameWorld.OnGameStarted));
 
         [PatchPrefix]
         public static void PatchPrefix()
@@ -646,46 +649,21 @@ namespace BossNotifier
     }
     #endregion
 
-    #region Billboard Component
-    // Billboard component - makes object always face the camera
-    public class Billboard : MonoBehaviour
-    {
-        private Camera _mainCamera;
-
-        private void Start()
-        {
-            _mainCamera = Camera.main;
-        }
-
-        private void LateUpdate()
-        {
-            if (_mainCamera != null)
-            {
-                transform.rotation = _mainCamera.transform.rotation;
-            }
-        }
-    }
-    #endregion
-
     #region BossMarkerInfo
-    // Class to hold marker information
     public class BossMarkerInfo
     {
         public Player Player { get; set; }
-        public string BossName { get; set; }      // Display name (shown on marker)
-        public string GroupName { get; set; }     // Group name (for death tracking/notifications)
+        public string BossName { get; set; }      // shown on the marker
+        public string GroupName { get; set; }     // death tracking / notifications
         public GameObject MarkerObject { get; set; }
-        public TextMesh SymbolTextMesh { get; set; }
-        public TextMesh InfoTextMesh { get; set; }
+        public float Distance { get; set; }       // last measured distance, drawn by OnGUI
 
-        public BossMarkerInfo(Player player, string bossName, string groupName, GameObject markerObject, TextMesh symbolTextMesh, TextMesh infoTextMesh)
+        public BossMarkerInfo(Player player, string bossName, string groupName, GameObject markerObject)
         {
             Player = player;
             BossName = bossName;
             GroupName = groupName;
             MarkerObject = markerObject;
-            SymbolTextMesh = symbolTextMesh;
-            InfoTextMesh = infoTextMesh;
         }
     }
     #endregion
@@ -693,48 +671,47 @@ namespace BossNotifier
     #region BossNotifierMono
     public class BossNotifierMono : MonoBehaviour
     {
+        public BossNotifierMono(IntPtr pointer) : base(pointer) { }
+
         public static BossNotifierMono Instance;
-        private List<string> bossNotificationMessages;
+        private List<string> bossNotificationMessages = new List<string>();
         public int intelCenterLevel;
 
-        // Marker system
         private GameWorld _gameWorld;
-        private Dictionary<Player, BossMarkerInfo> _bossMarkers = new Dictionary<Player, BossMarkerInfo>();
+        // Keyed by ProfileId: interop wrappers for the same Player are not guaranteed to be the
+        // same .NET object, so they are not safe dictionary keys.
+        private readonly Dictionary<string, BossMarkerInfo> _bossMarkers = new Dictionary<string, BossMarkerInfo>();
         private bool _markersVisible = true;
         private Camera _mainCamera;
+        private float _raidStartNotifyAt = -1f;
+
+        // Event handlers kept in fields so the exact same delegate is used for += and -=.
+        private Action<IPlayer> _onPersonAdd;
+        private Action<Player> _onDeadOrUnspawn;
 
         #region Initialization
         public static void Init()
         {
-            if (Singleton<GameWorld>.Instantiated)
+            if (!Singleton<GameWorld>.Instantiated) return;
+
+            var gameWorld = Singleton<GameWorld>.Instance;
+            Instance = gameWorld.gameObject.GetComponent<BossNotifierMono>() ?? gameWorld.gameObject.AddComponent<BossNotifierMono>();
+            BossNotifierPlugin.LogAt(LogLevel.Info, $"Game started on map {gameWorld.LocationId}");
+
+            try
             {
-                Instance = Singleton<GameWorld>.Instance.GetOrAddComponent<BossNotifierMono>();
-                BossNotifierPlugin.Log(LogLevel.Info, $"Game started on map {Singleton<GameWorld>.Instance.LocationId}");
-
-                // Get Intel Center level - SPT 4.0.x compatible
-                try
-                {
-                    var session = ClientAppUtils.GetMainApp().GetClientBackEndSession();
-                    var areas = session.Profile.Hideout.Areas;
-
-                    if (areas != null)
-                    {
-                        var intelCenter = areas.FirstOrDefault(a => a.AreaType == EAreaType.IntelligenceCenter);
-                        Instance.intelCenterLevel = intelCenter?.Level ?? 0;
-                    }
-                    else
-                    {
-                        Instance.intelCenterLevel = 0;
-                    }
-                }
-                catch (Exception ex)
-                {
-                    BossNotifierPlugin.Log(LogLevel.Warning, $"Could not get Intel Center level: {ex.Message}");
-                    Instance.intelCenterLevel = 0;
-                }
-
-                BossNotifierPlugin.Log(LogLevel.Info, $"Intel Center level: {Instance.intelCenterLevel}");
+                var session = ClientAppUtils.GetMainApp().GetClientBackEndSession();
+                var areas = session.Profile.Hideout.Areas;
+                var intelCenter = areas?.FirstOrDefault(a => a.AreaType == EAreaType.IntelligenceCenter);
+                Instance.intelCenterLevel = intelCenter?.Level ?? 0;
             }
+            catch (Exception ex)
+            {
+                BossNotifierPlugin.LogAt(LogLevel.Warning, $"Could not get Intel Center level: {ex.Message}");
+                Instance.intelCenterLevel = 0;
+            }
+
+            BossNotifierPlugin.LogAt(LogLevel.Info, $"Intel Center level: {Instance.intelCenterLevel}");
         }
 
         public void Start()
@@ -743,160 +720,107 @@ namespace BossNotifier
             _mainCamera = Camera.main;
             _markersVisible = BossNotifierPlugin.enableMarkers.Value;
 
-            // Register for player spawn events
+            _onPersonAdd = new Action<IPlayer>(OnPersonAdd);
+            _onDeadOrUnspawn = new Action<Player>(OnBossDeadOrUnspawn);
+
             if (_gameWorld != null)
             {
-                _gameWorld.OnPersonAdd += OnPersonAdd;
-                BossNotifierPlugin.Log(LogLevel.Info, "Registered OnPersonAdd event");
+                _gameWorld.OnPersonAdd += _onPersonAdd;
+                BossNotifierPlugin.LogAt(LogLevel.Info, "Registered OnPersonAdd event");
             }
 
-            // Initialize markers for already spawned players (bosses)
             InitializeExistingBossMarkers();
-
             GenerateBossNotifications();
-
-            // Notify addon that raid has started
             BossNotifierPlugin.InvokeOnRaidStarted();
 
-            if (!BossNotifierPlugin.showNotificationsOnRaidStart.Value) return;
-            Invoke("SendBossNotifications", 2f);
+            // Was Invoke("SendBossNotifications", 2f): name-based Invoke can't find methods of an
+            // injected IL2CPP class, so use a timer checked in Update instead.
+            if (BossNotifierPlugin.showNotificationsOnRaidStart.Value) _raidStartNotifyAt = Time.time + 2f;
         }
 
         private void InitializeExistingBossMarkers()
         {
             if (_gameWorld == null || _gameWorld.AllAlivePlayersList == null) return;
 
-            foreach (var player in _gameWorld.AllAlivePlayersList)
+            foreach (var player in _gameWorld.AllAlivePlayersList.ToList())
             {
-                if (player == null || player.IsYourPlayer) continue;
-
-                var role = player.Profile?.Info?.Settings?.Role;
-                if (role.HasValue && BossNotifierPlugin.IsBoss(role.Value))
-                {
-                    string groupName = BossNotifierPlugin.GetBossName(role.Value);          // Group name for notifications
-                    string displayName = BossNotifierPlugin.GetBossDisplayName(role.Value); // Display name for markers
-                    if (groupName != null && !_bossMarkers.ContainsKey(player))
-                    {
-                        CreateBossMarker(player, displayName ?? groupName, groupName);
-
-                        // FIX: Subscribe to death event for existing bosses
-                        player.OnPlayerDeadOrUnspawn += OnBossDeadOrUnspawn;
-
-                        RegisterCustomBossInRaid(role.Value, groupName);
-                    }
-                }
+                TrackPlayer(player);
             }
         }
 
-        // Custom bosses are intentionally skipped by BossLocationSpawnPatch (delayed/triggered/random
-        // spawns). Once the bot is actually in the world we add it to bossesInRaid so the player
-        // sees the "located" notification only when the boss is genuinely present.
+        private void OnPersonAdd(IPlayer iPlayer)
+        {
+            TrackPlayer(iPlayer as Player);
+        }
+
+        private void TrackPlayer(Player player)
+        {
+            if (player == null || player.IsYourPlayer) return;
+            if (_bossMarkers.ContainsKey(player.ProfileId)) return;
+
+            WildSpawnType role = player.Profile.Info.Settings.Role;
+
+            if (BossNotifierPlugin.IsBoss(role))
+            {
+                string groupName = BossNotifierPlugin.GetBossName(role);
+                string displayName = BossNotifierPlugin.GetBossDisplayName(role);
+                BossNotifierPlugin.LogAt(LogLevel.Info, $"Boss detected: {displayName ?? groupName} ({groupName})");
+                CreateBossMarker(player, displayName ?? groupName, groupName);
+                player.OnPlayerDeadOrUnspawn += _onDeadOrUnspawn;
+                RegisterCustomBossInRaid(role, groupName);
+            }
+            else if (BossNotifierPlugin.showGuardMarkers.Value && BossNotifierPlugin.IsGuard(role))
+            {
+                CreateBossMarker(player, BossNotifierPlugin.Lang.guard, BossNotifierPlugin.GuardsGroup);
+                player.OnPlayerDeadOrUnspawn += _onDeadOrUnspawn;
+            }
+        }
+
+        // Custom bosses are skipped by BossLocationSpawnPatch (delayed/triggered spawns). Once the
+        // bot is actually in the world we add it so the player only sees "located" when it's real.
         private void RegisterCustomBossInRaid(WildSpawnType role, string groupName)
         {
             if (!BossNotifierPlugin.customBossLookup.ContainsKey((int)role)) return;
             if (BossLocationSpawnPatch.bossesInRaid.ContainsKey(groupName)) return;
 
             BossLocationSpawnPatch.bossesInRaid[groupName] = "";
-            BossNotifierPlugin.Log(LogLevel.Info, $"Registered custom boss {groupName} in bossesInRaid via OnPersonAdd");
+            BossNotifierPlugin.LogAt(LogLevel.Info, $"Registered custom boss {groupName} in bossesInRaid via OnPersonAdd");
             GenerateBossNotifications();
         }
         #endregion
 
         #region Marker Creation
-        private void OnPersonAdd(IPlayer iPlayer)
-        {
-            Player player = iPlayer as Player;
-            if (player == null || player.IsYourPlayer) return;
-
-            var role = player.Profile?.Info?.Settings?.Role;
-            if (!role.HasValue) return;
-
-            // Check if this is a boss
-            if (BossNotifierPlugin.IsBoss(role.Value))
-            {
-                string groupName = BossNotifierPlugin.GetBossName(role.Value);          // Group name for notifications
-                string displayName = BossNotifierPlugin.GetBossDisplayName(role.Value); // Display name for markers
-                if (groupName != null)
-                {
-                    BossNotifierPlugin.Log(LogLevel.Info, $"Boss detected via OnPersonAdd: {displayName ?? groupName} ({groupName})");
-                    CreateBossMarker(player, displayName ?? groupName, groupName);
-
-                    // Subscribe to death event
-                    player.OnPlayerDeadOrUnspawn += OnBossDeadOrUnspawn;
-
-                    RegisterCustomBossInRaid(role.Value, groupName);
-                }
-            }
-        }
-
         private void CreateBossMarker(Player player, string bossName, string groupName)
         {
-            if (_bossMarkers.ContainsKey(player)) return;
-
             try
             {
-                // Get group-specific marker settings
                 string markerChar = BossNotifierPlugin.GetMarkerCharacter(groupName);
                 Color markerCol = BossNotifierPlugin.GetMarkerColor(groupName);
 
-                // Create main marker GameObject
+                // SPT 5.0: UnityEngine.TextMesh was stripped from the IL2CPP game build, and a
+                // world-space TMP canvas is not rendered by the game's Unity 6 pipeline either.
+                // The marker GameObject is now just an anchor (position + visible state); the
+                // symbol and text are drawn in screen space by OnGUI (IMGUI, like the F12 menu).
                 GameObject markerObj = new GameObject($"BossMarker_{bossName}");
-
-                // Create symbol object (▼) - child of marker
-                GameObject symbolObj = new GameObject("Symbol");
-                symbolObj.transform.SetParent(markerObj.transform);
-                symbolObj.transform.localPosition = Vector3.zero;
-
-                TextMesh symbolMesh = symbolObj.AddComponent<TextMesh>();
-                symbolMesh.text = markerChar;
-                symbolMesh.fontSize = BossNotifierPlugin.fontSize.Value;
-                symbolMesh.anchor = TextAnchor.MiddleCenter;
-                symbolMesh.alignment = TextAlignment.Center;
-                symbolMesh.color = markerCol;
-                symbolMesh.fontStyle = FontStyle.Bold;
-
-                // Create info object (name + distance) - child of marker, placed above the symbol
-                GameObject infoObj = new GameObject("Info");
-                infoObj.transform.SetParent(markerObj.transform);
-                infoObj.transform.localPosition = new Vector3(0, 0.05f, 0);
-
-                TextMesh infoMesh = infoObj.AddComponent<TextMesh>();
-                infoMesh.text = bossName;
-                infoMesh.fontSize = 48;
-                infoMesh.anchor = TextAnchor.LowerCenter;
-                infoMesh.alignment = TextAlignment.Center;
-                infoMesh.color = markerCol;
-                infoMesh.fontStyle = FontStyle.Bold;
-
-                // Add Billboard component to main marker (children follow)
-                markerObj.AddComponent<Billboard>();
-
-                // Set initial scale
-                markerObj.transform.localScale = Vector3.one * BossNotifierPlugin.markerBaseScale.Value;
-
-                // Position above head
                 UpdateMarkerPosition(markerObj, player);
 
-                // Set active based on config
+                var markerInfo = new BossMarkerInfo(player, bossName, groupName, markerObj);
                 markerObj.SetActive(_markersVisible && BossNotifierPlugin.enableMarkers.Value);
 
-                // Store marker info (bossName = display name, groupName = for tracking)
-                var markerInfo = new BossMarkerInfo(player, bossName, groupName, markerObj, symbolMesh, infoMesh);
-                _bossMarkers[player] = markerInfo;
+                _bossMarkers[player.ProfileId] = markerInfo;
 
-                // Track seen count for plural / custom groups so "all eliminated" only fires once everyone is dead
-                if (BossNotifierPlugin.pluralBosses.Contains(groupName) || BossNotifierPlugin.customBossGroups.Contains(groupName))
+                if (groupName != BossNotifierPlugin.GuardsGroup &&
+                    (BossNotifierPlugin.pluralBosses.Contains(groupName) || BossNotifierPlugin.customBossGroups.Contains(groupName)))
                 {
-                    int seen;
-                    BossNotifierPlugin.groupSeenCount.TryGetValue(groupName, out seen);
+                    BossNotifierPlugin.groupSeenCount.TryGetValue(groupName, out int seen);
                     BossNotifierPlugin.groupSeenCount[groupName] = seen + 1;
                 }
 
-                BossNotifierPlugin.Log(LogLevel.Info, $"Created marker for boss: {bossName} (group: {groupName})");
+                BossNotifierPlugin.LogAt(LogLevel.Info, $"Created marker for: {bossName} (group: {groupName})");
             }
             catch (Exception ex)
             {
-                BossNotifierPlugin.Log(LogLevel.Error, $"Failed to create marker for {bossName}: {ex.Message}");
+                BossNotifierPlugin.LogAt(LogLevel.Error, $"Failed to create marker for {bossName}: {ex.Message}");
             }
         }
 
@@ -904,22 +828,21 @@ namespace BossNotifier
         {
             if (player == null) return;
 
-            player.OnPlayerDeadOrUnspawn -= OnBossDeadOrUnspawn;
+            player.OnPlayerDeadOrUnspawn -= _onDeadOrUnspawn;
 
-            if (_bossMarkers.TryGetValue(player, out var markerInfo))
+            if (!_bossMarkers.TryGetValue(player.ProfileId, out var markerInfo)) return;
+
+            bool alive = player.HealthController != null && player.HealthController.IsAlive;
+            float dist = _mainCamera != null ? Vector3.Distance(_mainCamera.transform.position, player.Position) : -1f;
+            BossNotifierPlugin.LogAt(LogLevel.Info, $"Died/unspawned: {markerInfo.BossName} (group: {markerInfo.GroupName}, alive={alive}, distance={dist:F0}m)");
+
+            if (markerInfo.GroupName != BossNotifierPlugin.GuardsGroup)
             {
-                BossNotifierPlugin.Log(LogLevel.Info, $"Boss died/unspawned: {markerInfo.BossName} (group: {markerInfo.GroupName})");
-
-                // For plural and custom groups (Cultists, Blood Hounds, RUAF, ...) we count individual deaths
-                // and let IsGroupFullyEliminated decide. For single-instance bosses and Goons individuals
-                // (Knight/Big Pipe/Birdeye - the goons block in GenerateBossNotifications checks each by name)
-                // we mark the boss dead immediately.
                 bool isPluralOrCustom = BossNotifierPlugin.pluralBosses.Contains(markerInfo.GroupName)
                                         || BossNotifierPlugin.customBossGroups.Contains(markerInfo.GroupName);
                 if (isPluralOrCustom)
                 {
-                    int dead;
-                    BossNotifierPlugin.groupDeadCount.TryGetValue(markerInfo.GroupName, out dead);
+                    BossNotifierPlugin.groupDeadCount.TryGetValue(markerInfo.GroupName, out int dead);
                     BossNotifierPlugin.groupDeadCount[markerInfo.GroupName] = dead + 1;
                 }
                 else
@@ -927,54 +850,80 @@ namespace BossNotifier
                     BotBossPatch.deadBosses.Add(markerInfo.GroupName);
                 }
 
-                // Notify addon of boss death (use GroupName for consistency)
                 BossNotifierPlugin.InvokeOnBossDied(markerInfo.GroupName);
-
-                if (markerInfo.MarkerObject != null)
-                {
-                    Destroy(markerInfo.MarkerObject);
-                }
-                _bossMarkers.Remove(player);
-
-                // FIX: Regenerate notifications after boss death
-                GenerateBossNotifications();
             }
+
+            if (markerInfo.MarkerObject != null) Destroy(markerInfo.MarkerObject);
+            _bossMarkers.Remove(player.ProfileId);
+
+            GenerateBossNotifications();
         }
         #endregion
 
         #region Update Loop
         public void Update()
         {
-            // Handle vicinity notifications
+            if (_raidStartNotifyAt > 0f && Time.time >= _raidStartNotifyAt)
+            {
+                _raidStartNotifyAt = -1f;
+                SendBossNotifications();
+            }
+
+            CheckPendingDetections();
+
             if (BotBossPatch.vicinityNotifications.Count > 0)
             {
                 string notif = BotBossPatch.vicinityNotifications.Dequeue();
-                if (Instance.intelCenterLevel >= BossNotifierPlugin.intelCenterDetectedUnlockLevel.Value)
+                if (intelCenterLevel >= BossNotifierPlugin.intelCenterDetectedUnlockLevel.Value)
                 {
                     NotificationManager.DisplayMessageNotification(notif, ENotificationDurationType.Long);
-                    Instance.GenerateBossNotifications();
+                    GenerateBossNotifications();
                 }
             }
 
-            // Handle keyboard shortcuts
             if (IsKeyPressed(BossNotifierPlugin.showBossesKeyCode.Value))
             {
                 SendBossNotifications();
             }
 
-            // Handle marker toggle key
             if (IsKeyPressed(BossNotifierPlugin.toggleMarkersKey.Value))
             {
                 _markersVisible = !_markersVisible;
                 ToggleAllMarkers(_markersVisible);
-                string status = _markersVisible ? "ON" : "OFF";
-                NotificationManager.DisplayMessageNotification($"Boss Markers: {status}", ENotificationDurationType.Default);
+                string state = _markersVisible ? BossNotifierPlugin.Lang.on : BossNotifierPlugin.Lang.off;
+                NotificationManager.DisplayMessageNotification(BossNotifierPlugin.Format(BossNotifierPlugin.Lang.markersToggled, state: state), ENotificationDurationType.Default);
             }
 
-            // Update markers
             if (BossNotifierPlugin.enableMarkers.Value && _markersVisible)
             {
                 UpdateAllMarkers();
+            }
+        }
+
+        // "Detected in your vicinity" with a range: fire once the boss is close enough.
+        private void CheckPendingDetections()
+        {
+            if (BotBossPatch.pendingDetections.Count == 0) return;
+            var me = _gameWorld?.MainPlayer;
+            if (me == null) return;
+
+            int range = BossNotifierPlugin.detectionRange.Value;
+            for (int i = BotBossPatch.pendingDetections.Count - 1; i >= 0; i--)
+            {
+                var (notifName, boss) = BotBossPatch.pendingDetections[i];
+                bool gone = boss == null || boss.HealthController == null || !boss.HealthController.IsAlive;
+                if (gone || BotBossPatch.vicinityNotificationsSent.Contains(notifName))
+                {
+                    BotBossPatch.pendingDetections.RemoveAt(i);
+                    continue;
+                }
+
+                if (range <= 0 || Vector3.Distance(me.Position, boss.Position) <= range)
+                {
+                    BotBossPatch.pendingDetections.RemoveAt(i);
+                    BotBossPatch.vicinityNotificationsSent.Add(notifName);
+                    BotBossPatch.vicinityNotifications.Enqueue(BossNotifierPlugin.Format(BossNotifierPlugin.Lang.detected, notifName));
+                }
             }
         }
 
@@ -986,79 +935,60 @@ namespace BossNotifier
                 if (_mainCamera == null) return;
             }
 
-            Vector3 playerPos = _mainCamera.transform.position;
-            List<Player> toRemove = new List<Player>();
+            Vector3 cameraPos = _mainCamera.transform.position;
+            List<string> toRemove = new List<string>();
 
             foreach (var kvp in _bossMarkers)
             {
-                var player = kvp.Key;
                 var markerInfo = kvp.Value;
+                var player = markerInfo.Player;
 
-                // Check if player/marker still valid
                 if (player == null || markerInfo.MarkerObject == null)
                 {
-                    toRemove.Add(player);
+                    toRemove.Add(kvp.Key);
                     continue;
                 }
 
-                // Check if player is dead
                 if (player.HealthController != null && !player.HealthController.IsAlive)
                 {
-                    toRemove.Add(player);
+                    toRemove.Add(kvp.Key);
                     continue;
                 }
 
-                // Calculate distance
-                float distance = Vector3.Distance(playerPos, player.Position);
+                float distance = Vector3.Distance(cameraPos, player.Position);
 
-                // Hide if too far
-                if (distance > BossNotifierPlugin.visibilityDistance.Value)
+                // Too far, or (new option) too close
+                int hideWithin = BossNotifierPlugin.hideWithinDistance.Value;
+                if (distance > BossNotifierPlugin.visibilityDistance.Value || (hideWithin > 0 && distance < hideWithin))
                 {
                     markerInfo.MarkerObject.SetActive(false);
                     continue;
                 }
 
-                // Line of sight check (if show through walls is disabled)
                 if (!BossNotifierPlugin.showThroughWalls.Value)
                 {
                     Vector3 bossHeadPos = player.Position + Vector3.up * 1.5f;
-                    Vector3 direction = bossHeadPos - playerPos;
-
+                    Vector3 direction = bossHeadPos - cameraPos;
                     int layerMask = (1 << 12) | (1 << 11) | (1 << 16);
 
-                    if (Physics.Raycast(playerPos, direction.normalized, out RaycastHit hit, distance, layerMask))
+                    if (Physics.Raycast(cameraPos, direction.normalized, out RaycastHit hit, distance, layerMask) && hit.distance < distance - 1f)
                     {
-                        if (hit.distance < distance - 1f)
-                        {
-                            markerInfo.MarkerObject.SetActive(false);
-                            continue;
-                        }
+                        markerInfo.MarkerObject.SetActive(false);
+                        continue;
                     }
                 }
 
-                // Show marker
                 markerInfo.MarkerObject.SetActive(true);
-
-                // Update position
                 UpdateMarkerPosition(markerInfo.MarkerObject, player);
-
-                // Update scale based on distance
-                UpdateMarkerScale(markerInfo.MarkerObject, distance);
-
-                // Update text (with distance if enabled)
                 UpdateMarkerText(markerInfo, distance);
             }
 
-            // Clean up dead/invalid markers
-            foreach (var player in toRemove)
+            foreach (var key in toRemove)
             {
-                if (_bossMarkers.TryGetValue(player, out var markerInfo))
+                if (_bossMarkers.TryGetValue(key, out var markerInfo))
                 {
-                    if (markerInfo.MarkerObject != null)
-                    {
-                        Destroy(markerInfo.MarkerObject);
-                    }
-                    _bossMarkers.Remove(player);
+                    if (markerInfo.MarkerObject != null) Destroy(markerInfo.MarkerObject);
+                    _bossMarkers.Remove(key);
                 }
             }
         }
@@ -1066,75 +996,102 @@ namespace BossNotifier
         private void UpdateMarkerPosition(GameObject marker, Player player)
         {
             if (player == null || marker == null) return;
-
-            Vector3 headPos = player.Position + Vector3.up * 2.2f;
-            marker.transform.position = headPos;
-        }
-
-        private void UpdateMarkerScale(GameObject marker, float distance)
-        {
-            float baseScale = BossNotifierPlugin.markerBaseScale.Value;
-            float maxScale = BossNotifierPlugin.markerMaxScale.Value;
-
-            float scale = baseScale * (1f + distance / 50f);
-            scale = Mathf.Clamp(scale, baseScale, maxScale);
-
-            marker.transform.localScale = Vector3.one * scale;
+            marker.transform.position = player.Position + Vector3.up * 2.2f;
         }
 
         private void UpdateMarkerText(BossMarkerInfo markerInfo, float distance)
         {
-            // Get group-specific settings
-            string markerChar = BossNotifierPlugin.GetMarkerCharacter(markerInfo.GroupName);
-            Color markerCol = BossNotifierPlugin.GetMarkerColor(markerInfo.GroupName);
+            markerInfo.Distance = distance;
+        }
 
-            // Update symbol
-            if (markerInfo.SymbolTextMesh != null)
+        #region Marker Drawing (IMGUI)
+        private GUIStyle _symbolStyle;
+        private GUIStyle _infoStyle;
+
+        private static GUIStyle MakeStyle()
+        {
+            var style = new GUIStyle(GUI.skin.label);
+            style.alignment = TextAnchor.LowerCenter;
+            style.fontStyle = FontStyle.Bold;
+            style.wordWrap = false;
+            style.clipping = TextClipping.Overflow;
+            return style;
+        }
+
+        // Draws a label centred horizontally on x, with its bottom edge at y. Returns the label height.
+        private static float DrawLabel(float x, float bottomY, string text, GUIStyle style, Color color)
+        {
+            if (string.IsNullOrEmpty(text)) return 0f;
+            Vector2 size = style.CalcSize(new GUIContent(text));
+            var rect = new Rect(x - size.x / 2f, bottomY - size.y, size.x, size.y);
+
+            // 1px black outline for readability on bright backgrounds
+            style.normal.textColor = new Color(0f, 0f, 0f, color.a * 0.85f);
+            for (int dx = -1; dx <= 1; dx++)
+                for (int dy = -1; dy <= 1; dy++)
+                    if (dx != 0 || dy != 0)
+                        GUI.Label(new Rect(rect.x + dx * 2, rect.y + dy * 2, rect.width, rect.height), text, style);
+
+            style.normal.textColor = color;
+            GUI.Label(rect, text, style);
+            return size.y;
+        }
+
+        public void OnGUI()
+        {
+            if (Event.current == null || Event.current.type != EventType.Repaint) return;
+            if (_bossMarkers.Count == 0 || !_markersVisible || !BossNotifierPlugin.enableMarkers.Value) return;
+            if (_mainCamera == null) return;
+
+            if (_symbolStyle == null) { _symbolStyle = MakeStyle(); _infoStyle = MakeStyle(); }
+
+            // Sizes are tuned for 1080p and scaled with the screen height.
+            float uiScale = Screen.height / 1080f;
+            float maxDist = Mathf.Max(1f, BossNotifierPlugin.visibilityDistance.Value);
+            // The camera may render below screen resolution (upscalers), so map its pixels to the screen.
+            float sx = (float)Screen.width / Mathf.Max(1, _mainCamera.pixelWidth);
+            float sy = (float)Screen.height / Mathf.Max(1, _mainCamera.pixelHeight);
+
+            bool showName = BossNotifierPlugin.showBossName.Value;
+            bool showDist = BossNotifierPlugin.showDistance.Value;
+
+            foreach (var markerInfo in _bossMarkers.Values)
             {
-                markerInfo.SymbolTextMesh.text = markerChar;
-                markerInfo.SymbolTextMesh.fontSize = BossNotifierPlugin.fontSize.Value;
-                markerInfo.SymbolTextMesh.color = markerCol;
-            }
+                var obj = markerInfo.MarkerObject;
+                if (obj == null || !obj.activeSelf) continue;
 
-            // Update info (name + distance)
-            if (markerInfo.InfoTextMesh != null)
-            {
-                bool showName = BossNotifierPlugin.showBossName.Value;
-                bool showDist = BossNotifierPlugin.showDistance.Value;
+                Vector3 sp = _mainCamera.WorldToScreenPoint(obj.transform.position);
+                if (sp.z <= 0f) continue; // behind the camera
 
-                if (showName && showDist)
-                {
-                    markerInfo.InfoTextMesh.text = $"{markerInfo.BossName}\n{distance:F0}m";
-                }
-                else if (showName && !showDist)
-                {
-                    markerInfo.InfoTextMesh.text = markerInfo.BossName;
-                }
-                else if (!showName && showDist)
-                {
-                    markerInfo.InfoTextMesh.text = $"{distance:F0}m";
-                }
-                else
-                {
-                    markerInfo.InfoTextMesh.text = "";
-                }
+                float x = sp.x * sx;
+                float y = Screen.height - sp.y * sy;
 
-                markerInfo.InfoTextMesh.color = markerCol;
+                // Farther markers get a bit smaller, never below 60% of the configured size.
+                float shrink = Mathf.Lerp(1f, 0.6f, Mathf.Clamp01(markerInfo.Distance / maxDist));
+                _symbolStyle.fontSize = Mathf.Max(8, Mathf.RoundToInt(BossNotifierPlugin.fontSize.Value * 0.5f * uiScale * shrink));
+                _infoStyle.fontSize = Mathf.Max(8, Mathf.RoundToInt(16f * uiScale * shrink));
 
-                float fontSizeRatio = BossNotifierPlugin.fontSize.Value / 64f;
-                float yOffset = 0.05f * fontSizeRatio;
-                markerInfo.InfoTextMesh.transform.localPosition = new Vector3(0, yOffset, 0);
+                Color color = BossNotifierPlugin.GetMarkerColor(markerInfo.GroupName);
+                string symbol = BossNotifierPlugin.GetMarkerCharacter(markerInfo.GroupName);
+
+                string info;
+                if (showName && showDist) info = $"{markerInfo.BossName}\n{markerInfo.Distance:F0}m";
+                else if (showName) info = markerInfo.BossName;
+                else if (showDist) info = $"{markerInfo.Distance:F0}m";
+                else info = "";
+
+                // Symbol sits just above the head, the name/distance just above the symbol.
+                float symbolHeight = DrawLabel(x, y, symbol, _symbolStyle, color);
+                DrawLabel(x, y - symbolHeight + 2f * uiScale, info, _infoStyle, color);
             }
         }
+        #endregion
 
         private void ToggleAllMarkers(bool visible)
         {
             foreach (var markerInfo in _bossMarkers.Values)
             {
-                if (markerInfo.MarkerObject != null)
-                {
-                    markerInfo.MarkerObject.SetActive(visible);
-                }
+                if (markerInfo.MarkerObject != null) markerInfo.MarkerObject.SetActive(visible);
             }
         }
         #endregion
@@ -1147,7 +1104,7 @@ namespace BossNotifier
 
             if (bossNotificationMessages.Count == 0)
             {
-                NotificationManager.DisplayMessageNotification("No Bosses Located", ENotificationDurationType.Long);
+                NotificationManager.DisplayMessageNotification(BossNotifierPlugin.Lang.noBosses, ENotificationDurationType.Long);
                 return;
             }
 
@@ -1159,128 +1116,89 @@ namespace BossNotifier
 
         public void GenerateBossNotifications()
         {
+            var lang = BossNotifierPlugin.Lang;
             bossNotificationMessages = new List<string>();
 
             bool isDayTime = IsDay();
             bool isLocationUnlocked = intelCenterLevel >= BossNotifierPlugin.intelCenterLocationUnlockLevel.Value;
             bool isDetectionUnlocked = intelCenterLevel >= BossNotifierPlugin.intelCenterDetectedUnlockLevel.Value;
 
-            // Track if we already added Goons notification
             bool goonsNotificationAdded = false;
-            string goonsLocation = "";
-            bool goonsDetected = false;
 
             foreach (var bossSpawn in BossLocationSpawnPatch.bossesInRaid)
             {
                 if (isDayTime && bossSpawn.Key.Equals("Cultists")) continue;
 
-                // Handle Goons as a group
                 if (BossNotifierPlugin.goonMembers.Contains(bossSpawn.Key))
                 {
-                    if (!goonsNotificationAdded)
-                    {
-                        goonsLocation = bossSpawn.Value;
-                        goonsDetected = BotBossPatch.spawnedBosses.Contains("Knight") ||
-                                       BotBossPatch.spawnedBosses.Contains("Big Pipe") ||
-                                       BotBossPatch.spawnedBosses.Contains("Birdeye");
+                    if (goonsNotificationAdded) continue;
 
-                        // Check if ALL goons are dead
-                        bool allGoonsDead = BotBossPatch.deadBosses.Contains("Knight") &&
-                                           BotBossPatch.deadBosses.Contains("Big Pipe") &&
-                                           BotBossPatch.deadBosses.Contains("Birdeye");
+                    string goonsLocation = bossSpawn.Value;
+                    bool goonsDetected = BotBossPatch.spawnedBosses.Contains("Knight") ||
+                                         BotBossPatch.spawnedBosses.Contains("Big Pipe") ||
+                                         BotBossPatch.spawnedBosses.Contains("Birdeye");
+                    bool allGoonsDead = BotBossPatch.deadBosses.Contains("Knight") &&
+                                        BotBossPatch.deadBosses.Contains("Big Pipe") &&
+                                        BotBossPatch.deadBosses.Contains("Birdeye");
 
-                        string goonsMessage;
-                        if (allGoonsDead)
-                        {
-                            goonsMessage = "Goons have been eliminated. ☠";
-                        }
-                        else if (!isLocationUnlocked || goonsLocation == null || goonsLocation.Equals(""))
-                        {
-                            goonsMessage = $"Goons have been located.{(isDetectionUnlocked && goonsDetected ? " ✓" : "")}";
-                        }
-                        else
-                        {
-                            goonsMessage = $"Goons have been located near {goonsLocation}.{(isDetectionUnlocked && goonsDetected ? " ✓" : "")}";
-                        }
-                        bossNotificationMessages.Add(goonsMessage);
-                        goonsNotificationAdded = true;
-                    }
+                    bossNotificationMessages.Add(BuildMessage("Goons", goonsLocation, allGoonsDead, isLocationUnlocked, isDetectionUnlocked && goonsDetected));
+                    goonsNotificationAdded = true;
                     continue;
                 }
 
                 bool isDetected = BotBossPatch.spawnedBosses.Contains(bossSpawn.Key);
+                bool isDead = BossNotifierPlugin.pluralBosses.Contains(bossSpawn.Key) || BossNotifierPlugin.customBossGroups.Contains(bossSpawn.Key)
+                    ? BossNotifierPlugin.IsGroupFullyEliminated(bossSpawn.Key)
+                    : BotBossPatch.deadBosses.Contains(bossSpawn.Key);
 
-                // Plural and custom groups: "eliminated" only when every seen member is dead.
-                // Single-instance bosses: deadBosses set is authoritative.
-                bool isDead;
-                if (BossNotifierPlugin.pluralBosses.Contains(bossSpawn.Key) || BossNotifierPlugin.customBossGroups.Contains(bossSpawn.Key))
-                {
-                    isDead = BossNotifierPlugin.IsGroupFullyEliminated(bossSpawn.Key);
-                }
-                else
-                {
-                    isDead = BotBossPatch.deadBosses.Contains(bossSpawn.Key);
-                }
-
-                string notificationMessage;
-
-                if (isDead)
-                {
-                    notificationMessage = $"{bossSpawn.Key} {(BossNotifierPlugin.pluralBosses.Contains(bossSpawn.Key) ? "have" : "has")} been eliminated. ☠";
-                }
-                else if (!isLocationUnlocked || bossSpawn.Value == null || bossSpawn.Value.Equals(""))
-                {
-                    notificationMessage = $"{bossSpawn.Key} {(BossNotifierPlugin.pluralBosses.Contains(bossSpawn.Key) ? "have" : "has")} been located.{(isDetectionUnlocked && isDetected ? " ✓" : "")}";
-                }
-                else
-                {
-                    notificationMessage = $"{bossSpawn.Key} {(BossNotifierPlugin.pluralBosses.Contains(bossSpawn.Key) ? "have" : "has")} been located near {bossSpawn.Value}.{(isDetectionUnlocked && isDetected ? " ✓" : "")}";
-                }
-                bossNotificationMessages.Add(notificationMessage);
+                bossNotificationMessages.Add(BuildMessage(bossSpawn.Key, bossSpawn.Value, isDead, isLocationUnlocked, isDetectionUnlocked && isDetected));
             }
+        }
+
+        private static string BuildMessage(string name, string location, bool isDead, bool isLocationUnlocked, bool showDetectedTick)
+        {
+            var lang = BossNotifierPlugin.Lang;
+            if (isDead) return BossNotifierPlugin.Format(lang.eliminated, name);
+
+            string tick = showDetectedTick ? " ✓" : "";
+            if (!isLocationUnlocked || string.IsNullOrEmpty(location))
+                return BossNotifierPlugin.Format(lang.located, name) + tick;
+            return BossNotifierPlugin.Format(lang.locatedNear, name, location) + tick;
         }
 
         private bool IsDay()
         {
             var gameWorld = Singleton<GameWorld>.Instance;
-            if (gameWorld != null)
-            {
-                int hour = gameWorld.GameDateTime.Calculate().Hour;
-                return hour >= 7 && hour < 22;
-            }
-            return false;
+            if (gameWorld == null) return false;
+            int hour = gameWorld.GameDateTime.Calculate().Hour;
+            return hour >= 7 && hour < 22;
         }
         #endregion
 
         #region Cleanup
         public void OnDestroy()
         {
-            if (_gameWorld != null)
+            if (_gameWorld != null && _onPersonAdd != null)
             {
-                _gameWorld.OnPersonAdd -= OnPersonAdd;
+                _gameWorld.OnPersonAdd -= _onPersonAdd;
             }
 
             foreach (var markerInfo in _bossMarkers.Values)
             {
-                if (markerInfo.MarkerObject != null)
-                {
-                    Destroy(markerInfo.MarkerObject);
-                }
-                if (markerInfo.Player != null)
-                {
-                    markerInfo.Player.OnPlayerDeadOrUnspawn -= OnBossDeadOrUnspawn;
-                }
+                if (markerInfo.MarkerObject != null) Destroy(markerInfo.MarkerObject);
+                if (markerInfo.Player != null && _onDeadOrUnspawn != null) markerInfo.Player.OnPlayerDeadOrUnspawn -= _onDeadOrUnspawn;
             }
             _bossMarkers.Clear();
 
             BossLocationSpawnPatch.bossesInRaid.Clear();
             BotBossPatch.spawnedBosses.Clear();
             BotBossPatch.deadBosses.Clear();
-            BotBossPatch.vicinityNotificationsSent.Clear(); // FIX: Clear this too
+            BotBossPatch.vicinityNotificationsSent.Clear();
+            BotBossPatch.pendingDetections.Clear();
             BossNotifierPlugin.groupSeenCount.Clear();
             BossNotifierPlugin.groupDeadCount.Clear();
 
-            // Notify addon that raid ended
+            if (Instance == this) Instance = null;
             BossNotifierPlugin.InvokeOnRaidEnded();
         }
         #endregion
@@ -1292,18 +1210,14 @@ namespace BossNotifier
             return (int)BossNotifierPlugin.FikaClientTypeProperty.GetValue(null) == 2;
         }
 
-        bool IsKeyPressed(KeyboardShortcut key)
+        private static bool IsKeyPressed(KeyboardShortcut key)
         {
-            if (!UnityInput.Current.GetKeyDown(key.MainKey))
-            {
-                return false;
-            }
+            // KeyCode.None (hotkey disabled in the F12 menu) never reports as pressed.
+            if (key.MainKey == KeyCode.None) return false;
+            if (!Input.GetKeyDown(key.MainKey)) return false;
             foreach (var modifier in key.Modifiers)
             {
-                if (!UnityInput.Current.GetKey(modifier))
-                {
-                    return false;
-                }
+                if (!Input.GetKey(modifier)) return false;
             }
             return true;
         }

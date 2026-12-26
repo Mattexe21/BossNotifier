@@ -20,6 +20,29 @@
         {
           "id": 848423,
           "displayName": "Support"
+        },
+        {
+          "id": 848424,
+          "displayName": "Wedge"
+        },
+        {
+          "id": 848426,
+          "displayName": "Raider"
+        }
+      ]
+    },
+    {
+      "groupName": "Scourge",
+      "pluginGUID": "com.manimal.scourge",
+      "isPlural": true,
+      "members": [
+        {
+          "id": 776720,
+          "displayName": "Boss"
+        },
+        {
+          "id": 776721,
+          "displayName": "Follower"
         }
       ]
     },
