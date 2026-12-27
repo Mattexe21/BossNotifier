@@ -29,7 +29,7 @@ namespace BossNotifier
     //  - new 1.3.5 bosses (Wedge, Scourge, Killa/Tagilla agro variants)
     //  - new options: hide marker within distance, guard markers, BTR, detection range,
     //    name drawn above the symbol, translatable texts (lang.json)
-    [BepInPlugin("Mattexe.BossNotifier", "BossNotifier", "2.0.0")]
+    [BepInPlugin("Mattexe.BossNotifier", "BossNotifier", "2.1.0")]
     [BepInDependency("com.sptushonka.core")]
     [BepInDependency("com.fika.core", BepInDependency.DependencyFlags.SoftDependency)]
     public class BossNotifierPlugin : BasePlugin
@@ -336,9 +336,13 @@ namespace BossNotifier
             new NewGamePatch().Enable();
             new BotBossPatch().Enable();
 
+            // Only adds locations to custom groups: if it can't be applied the rest must still work.
+            try { new CustomBossZonePatch().Enable(); }
+            catch (Exception ex) { Log.LogError($"Custom boss locations disabled: {ex.Message}"); }
+
             Config.SettingChanged += Config_SettingChanged;
 
-            Log.LogInfo("Plugin BossNotifier v2.0.0 is loaded!");
+            Log.LogInfo("Plugin BossNotifier v2.1.0 is loaded!");
             OnPluginAwake?.Invoke();
         }
 
@@ -537,7 +541,7 @@ namespace BossNotifier
 
         public static Dictionary<string, string> bossesInRaid = new Dictionary<string, string>();
 
-        private static void TryAddBoss(string boss, string location)
+        internal static void TryAddBoss(string boss, string location)
         {
             if (location == null)
             {
@@ -546,7 +550,8 @@ namespace BossNotifier
             }
             if (bossesInRaid.TryGetValue(boss, out var existing))
             {
-                if (!existing.Contains(location) && !location.Equals(""))
+                // Compare whole names: "Broken Village" must not hide "Village"
+                if (!location.Equals("") && !existing.Split(", ").Contains(location))
                 {
                     bossesInRaid[boss] = existing.Equals("") ? location : existing + ", " + location;
                 }
@@ -636,6 +641,37 @@ namespace BossNotifier
         }
     }
 
+    // Custom groups are skipped by BossLocationSpawnPatch, so they used to have no location. This
+    // records the zone the game assigned to each member when it activates. Nothing is re-sent: the
+    // location shows up in the next notification. Based on PR #6 by fernandolirola.
+    public class CustomBossZonePatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod() => AccessTools.Method(typeof(BotOwner), nameof(BotOwner.PreActivate));
+
+        [PatchPostfix]
+        private static void PatchPostfix(BotOwner __instance, BotZone zone)
+        {
+            try
+            {
+                if (zone == null) return;
+                var settings = __instance?.Profile?.Info?.Settings;
+                if (settings == null) return;
+                if (!BossNotifierPlugin.customBossLookup.TryGetValue((int)settings.Role, out string groupName)) return;
+
+                string zoneName = BossNotifierPlugin.GetZoneName(zone.name);
+                BossNotifierPlugin.LogAt(LogLevel.Info, $"Custom boss {groupName} @ zone {zone.name} translated to {zoneName}");
+                if (string.IsNullOrEmpty(zoneName)) return;
+
+                BossLocationSpawnPatch.TryAddBoss(groupName, zoneName);
+                if (BossNotifierMono.Instance != null) BossNotifierMono.Instance.GenerateBossNotifications();
+            }
+            catch (Exception ex)
+            {
+                BossNotifierPlugin.LogAt(LogLevel.Warning, $"Could not read custom boss zone: {ex.Message}");
+            }
+        }
+    }
+
     // Raid start
     internal class NewGamePatch : ModulePatch
     {
@@ -681,7 +717,12 @@ namespace BossNotifier
         // Keyed by ProfileId: interop wrappers for the same Player are not guaranteed to be the
         // same .NET object, so they are not safe dictionary keys.
         private readonly Dictionary<string, BossMarkerInfo> _bossMarkers = new Dictionary<string, BossMarkerInfo>();
-        private bool _markersVisible = true;
+        // Bosses the game removed while still alive. They are not dead: they may come back.
+        private readonly Dictionary<string, BossMarkerInfo> _removedAlive = new Dictionary<string, BossMarkerInfo>();
+        // Each bot counts toward its group only once, even if it is removed and comes back.
+        private readonly HashSet<string> _countedProfiles = new HashSet<string>();
+        private const float ResyncInterval = 2f;
+        private float _nextResync;
         private Camera _mainCamera;
         private float _raidStartNotifyAt = -1f;
 
@@ -695,6 +736,9 @@ namespace BossNotifier
             if (!Singleton<GameWorld>.Instantiated) return;
 
             var gameWorld = Singleton<GameWorld>.Instance;
+            // The hideout is a GameWorld too, but it has no location, raid clock or bosses.
+            if (string.IsNullOrEmpty(gameWorld.LocationId)) return;
+
             Instance = gameWorld.gameObject.GetComponent<BossNotifierMono>() ?? gameWorld.gameObject.AddComponent<BossNotifierMono>();
             BossNotifierPlugin.LogAt(LogLevel.Info, $"Game started on map {gameWorld.LocationId}");
 
@@ -718,7 +762,6 @@ namespace BossNotifier
         {
             _gameWorld = Singleton<GameWorld>.Instance;
             _mainCamera = Camera.main;
-            _markersVisible = BossNotifierPlugin.enableMarkers.Value;
 
             _onPersonAdd = new Action<IPlayer>(OnPersonAdd);
             _onDeadOrUnspawn = new Action<Player>(OnBossDeadOrUnspawn);
@@ -757,6 +800,7 @@ namespace BossNotifier
         {
             if (player == null || player.IsYourPlayer) return;
             if (_bossMarkers.ContainsKey(player.ProfileId)) return;
+            if (IsDead(player)) return;
 
             WildSpawnType role = player.Profile.Info.Settings.Role;
 
@@ -805,12 +849,14 @@ namespace BossNotifier
                 UpdateMarkerPosition(markerObj, player);
 
                 var markerInfo = new BossMarkerInfo(player, bossName, groupName, markerObj);
-                markerObj.SetActive(_markersVisible && BossNotifierPlugin.enableMarkers.Value);
+                markerObj.SetActive(BossNotifierPlugin.enableMarkers.Value);
 
                 _bossMarkers[player.ProfileId] = markerInfo;
+                _removedAlive.Remove(player.ProfileId);
 
                 if (groupName != BossNotifierPlugin.GuardsGroup &&
-                    (BossNotifierPlugin.pluralBosses.Contains(groupName) || BossNotifierPlugin.customBossGroups.Contains(groupName)))
+                    (BossNotifierPlugin.pluralBosses.Contains(groupName) || BossNotifierPlugin.customBossGroups.Contains(groupName)) &&
+                    _countedProfiles.Add(player.ProfileId))
                 {
                     BossNotifierPlugin.groupSeenCount.TryGetValue(groupName, out int seen);
                     BossNotifierPlugin.groupSeenCount[groupName] = seen + 1;
@@ -832,10 +878,27 @@ namespace BossNotifier
 
             if (!_bossMarkers.TryGetValue(player.ProfileId, out var markerInfo)) return;
 
-            bool alive = player.HealthController != null && player.HealthController.IsAlive;
+            bool alive = !IsDead(player);
             float dist = _mainCamera != null ? Vector3.Distance(_mainCamera.transform.position, player.Position) : -1f;
             BossNotifierPlugin.LogAt(LogLevel.Info, $"Died/unspawned: {markerInfo.BossName} (group: {markerInfo.GroupName}, alive={alive}, distance={dist:F0}m)");
 
+            if (markerInfo.MarkerObject != null) Destroy(markerInfo.MarkerObject);
+            _bossMarkers.Remove(player.ProfileId);
+
+            // This event also fires when the game removes a living bot: that is not a kill.
+            if (alive)
+            {
+                _removedAlive[player.ProfileId] = markerInfo;
+                return;
+            }
+
+            RegisterDeath(markerInfo);
+        }
+
+        private static bool IsDead(Player player) => player.HealthController != null && !player.HealthController.IsAlive;
+
+        private void RegisterDeath(BossMarkerInfo markerInfo)
+        {
             if (markerInfo.GroupName != BossNotifierPlugin.GuardsGroup)
             {
                 bool isPluralOrCustom = BossNotifierPlugin.pluralBosses.Contains(markerInfo.GroupName)
@@ -853,10 +916,26 @@ namespace BossNotifier
                 BossNotifierPlugin.InvokeOnBossDied(markerInfo.GroupName);
             }
 
-            if (markerInfo.MarkerObject != null) Destroy(markerInfo.MarkerObject);
-            _bossMarkers.Remove(player.ProfileId);
-
             GenerateBossNotifications();
+        }
+
+        // Puts markers back on bosses that were removed alive and returned, and catches the ones
+        // that turned out to be dead after all.
+        private void ResyncMarkers()
+        {
+            foreach (var kvp in _removedAlive.ToList())
+            {
+                Player player = kvp.Value.Player;
+                if (player == null || !IsDead(player)) continue;
+                _removedAlive.Remove(kvp.Key);
+                RegisterDeath(kvp.Value);
+            }
+
+            if (_gameWorld == null || _gameWorld.AllAlivePlayersList == null) return;
+            foreach (var player in _gameWorld.AllAlivePlayersList.ToList())
+            {
+                if (player != null && player.gameObject.activeInHierarchy) TrackPlayer(player);
+            }
         }
         #endregion
 
@@ -888,16 +967,23 @@ namespace BossNotifier
 
             if (IsKeyPressed(BossNotifierPlugin.toggleMarkersKey.Value))
             {
-                _markersVisible = !_markersVisible;
-                ToggleAllMarkers(_markersVisible);
-                string state = _markersVisible ? BossNotifierPlugin.Lang.on : BossNotifierPlugin.Lang.off;
+                // Flips the setting itself, so the key and the F12 menu always agree.
+                BossNotifierPlugin.enableMarkers.Value = !BossNotifierPlugin.enableMarkers.Value;
+                string state = BossNotifierPlugin.enableMarkers.Value ? BossNotifierPlugin.Lang.on : BossNotifierPlugin.Lang.off;
                 NotificationManager.DisplayMessageNotification(BossNotifierPlugin.Format(BossNotifierPlugin.Lang.markersToggled, state: state), ENotificationDurationType.Default);
             }
 
-            if (BossNotifierPlugin.enableMarkers.Value && _markersVisible)
+            if (Time.time >= _nextResync)
             {
-                UpdateAllMarkers();
+                _nextResync = Time.time + ResyncInterval;
+                ResyncMarkers();
             }
+        }
+
+        // Bots move during Update: placing markers afterwards keeps them from trailing a frame behind.
+        public void LateUpdate()
+        {
+            if (BossNotifierPlugin.enableMarkers.Value) UpdateAllMarkers();
         }
 
         // "Detected in your vicinity" with a range: fire once the boss is close enough.
@@ -929,7 +1015,8 @@ namespace BossNotifier
 
         private void UpdateAllMarkers()
         {
-            if (_mainCamera == null)
+            // The active camera can change mid-raid (spectator, free camera mods)
+            if (_mainCamera == null || !_mainCamera.isActiveAndEnabled)
             {
                 _mainCamera = Camera.main;
                 if (_mainCamera == null) return;
@@ -949,9 +1036,15 @@ namespace BossNotifier
                     continue;
                 }
 
-                if (player.HealthController != null && !player.HealthController.IsAlive)
+                if (IsDead(player))
                 {
                     toRemove.Add(kvp.Key);
+                    continue;
+                }
+
+                if (markerInfo.GroupName == BossNotifierPlugin.GuardsGroup && !BossNotifierPlugin.showGuardMarkers.Value)
+                {
+                    markerInfo.MarkerObject.SetActive(false);
                     continue;
                 }
 
@@ -987,6 +1080,12 @@ namespace BossNotifier
             {
                 if (_bossMarkers.TryGetValue(key, out var markerInfo))
                 {
+                    // Dead but the death event hasn't arrived: go through the same path so it is counted.
+                    if (markerInfo.Player != null && IsDead(markerInfo.Player))
+                    {
+                        OnBossDeadOrUnspawn(markerInfo.Player);
+                        continue;
+                    }
                     if (markerInfo.MarkerObject != null) Destroy(markerInfo.MarkerObject);
                     _bossMarkers.Remove(key);
                 }
@@ -1040,7 +1139,7 @@ namespace BossNotifier
         public void OnGUI()
         {
             if (Event.current == null || Event.current.type != EventType.Repaint) return;
-            if (_bossMarkers.Count == 0 || !_markersVisible || !BossNotifierPlugin.enableMarkers.Value) return;
+            if (_bossMarkers.Count == 0 || !BossNotifierPlugin.enableMarkers.Value) return;
             if (_mainCamera == null) return;
 
             if (_symbolStyle == null) { _symbolStyle = MakeStyle(); _infoStyle = MakeStyle(); }
@@ -1087,13 +1186,6 @@ namespace BossNotifier
         }
         #endregion
 
-        private void ToggleAllMarkers(bool visible)
-        {
-            foreach (var markerInfo in _bossMarkers.Values)
-            {
-                if (markerInfo.MarkerObject != null) markerInfo.MarkerObject.SetActive(visible);
-            }
-        }
         #endregion
 
         #region Notifications
@@ -1169,7 +1261,7 @@ namespace BossNotifier
         private bool IsDay()
         {
             var gameWorld = Singleton<GameWorld>.Instance;
-            if (gameWorld == null) return false;
+            if (gameWorld == null || gameWorld.GameDateTime == null) return false;
             int hour = gameWorld.GameDateTime.Calculate().Hour;
             return hour >= 7 && hour < 22;
         }
@@ -1189,6 +1281,8 @@ namespace BossNotifier
                 if (markerInfo.Player != null && _onDeadOrUnspawn != null) markerInfo.Player.OnPlayerDeadOrUnspawn -= _onDeadOrUnspawn;
             }
             _bossMarkers.Clear();
+            _removedAlive.Clear();
+            _countedProfiles.Clear();
 
             BossLocationSpawnPatch.bossesInRaid.Clear();
             BotBossPatch.spawnedBosses.Clear();

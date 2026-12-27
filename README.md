@@ -1,11 +1,13 @@
-# BossNotifier for SPT 4.1.3
+# BossNotifier for SPT 5.0
+
+For SPT 4.1.x use version 1.2.1.
 
 A client mod that notifies you which bosses are present in your raid.
 
 ## Features
 
 - 🔔 Notification at raid start showing which bosses spawned
-- 📍 Shows boss spawn locations (if Intel Center unlocked)
+- 📍 Shows boss spawn locations (if Intel Center unlocked), including custom boss groups from `custom_bosses.json`
 - ✓ Real-time detection when you get near a boss
 - 🌙 Cultist notifications only appear at night (7 PM - 7 AM)
 - ⌨️ Press 'O' to show boss notifications again (can change by F12 menu)
@@ -24,18 +26,16 @@ A client mod that notifies you which bosses are present in your raid.
 
 ## Build Requirements
 
-If you want to compile from source, you need these DLLs:
-- `BepInEx.dll` (from SPT/BepInEx/core/)
-- `0Harmony.dll` (from SPT/BepInEx/core/)
-- `Assembly-CSharp.dll` (from SPT/EscapeFromTarkov_Data/Managed/)
-- `UnityEngine.dll` (from SPT/EscapeFromTarkov_Data/Managed/)
-- `spt-reflection.dll` (from SPT/BepInEx/plugins/spt/)
-- `spt-common.dll` (from SPT/BepInEx/plugins/spt/)
+You need the .NET 10 SDK. Dependencies are restored from NuGet (see `nuget.config`), no game install required:
+
+```
+dotnet build -c Release
+```
 
 ## Credits
 
 - Original mod by [Mattdokn](https://github.com/m-barneto/BossNotifier)
-- Updated for SPT 4.1.3
+- Custom boss group locations and marker fixes based on [PR #6](https://github.com/Mattexe21/BossNotifier/pull/6) by fernandolirola
 
 ## License
 
