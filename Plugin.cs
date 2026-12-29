@@ -7,6 +7,7 @@ using Comfort.Common;
 using EFT;
 using EFT.Communications;
 using HarmonyLib;
+using Il2CppInterop.Runtime.Attributes;
 using SPTushonka.Reflection.Patching;
 using SPTushonka.Reflection.Utils;
 using System;
@@ -17,6 +18,7 @@ using System.Reflection;
 using System.Text;
 using System.Text.Json;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 #pragma warning disable IDE0051 // Remove unused private members
 
@@ -701,6 +703,191 @@ namespace BossNotifier
             GroupName = groupName;
             MarkerObject = markerObject;
         }
+
+        // Farther markers get a bit smaller, never below 60% of the configured size.
+        public float Shrink =>
+            Mathf.Lerp(1f, 0.6f, Mathf.Clamp01(Distance / Mathf.Max(1f, BossNotifierPlugin.visibilityDistance.Value)));
+
+        // The name and distance lines, as enabled in the settings.
+        public string InfoText
+        {
+            get
+            {
+                bool showName = BossNotifierPlugin.showBossName.Value;
+                bool showDist = BossNotifierPlugin.showDistance.Value;
+                if (showName && showDist) return $"{BossName}\n{Distance:F0}m";
+                if (showName) return BossName;
+                return showDist ? $"{Distance:F0}m" : "";
+            }
+        }
+    }
+    #endregion
+
+    #region Scope Markers
+    // A magnified scope shows its own camera's picture on the lens. Markers are drawn into that
+    // picture, so they follow the lens and its zoom exactly as the picture does. Drawing after
+    // everything else keeps walls and the scope camera's own effects from changing them.
+    public class ScopeMarkerOverlay : MonoBehaviour
+    {
+        public ScopeMarkerOverlay(IntPtr pointer) : base(pointer) { }
+
+        // Typical share of the screen height that the scope picture fills when aiming. Makes
+        // markers in the scope about as large as those outside it.
+        private const float PictureScreenShare = 0.6f;
+
+        private Camera _camera;
+        private CommandBuffer _commands;
+        private Mesh _mesh;
+        private Font _font;
+        private TextGenerator _text;
+        private Il2CppSystem.Collections.Generic.List<UIVertex> _glyphs;
+
+        private readonly List<Vector3> _vertices = new List<Vector3>();
+        private readonly List<Vector2> _uvs = new List<Vector2>();
+        private readonly List<Color32> _colors = new List<Color32>();
+        private readonly List<int> _triangles = new List<int>();
+
+        // Runs once the scope camera is in its final position for the frame.
+        public void OnPreRender()
+        {
+            if (_commands == null) Setup();
+            _commands.Clear();
+
+            RenderTexture picture = _camera.targetTexture;
+            var owner = BossNotifierMono.Instance;
+            if (picture == null || owner == null || _font == null) return;
+
+            BuildMesh(owner.VisibleMarkers(), picture.width, picture.height);
+            if (_vertices.Count == 0) return;
+
+            _commands.SetRenderTarget(new RenderTargetIdentifier(picture));
+            _commands.SetViewProjectionMatrices(Matrix4x4.identity, Matrix4x4.Ortho(0f, picture.width, 0f, picture.height, -1f, 1f));
+            // The font's own shader ignores depth.
+            _commands.DrawMesh(_mesh, Matrix4x4.identity, _font.material, 0, 0);
+        }
+
+        public void OnDestroy()
+        {
+            if (_commands != null)
+            {
+                if (_camera != null) _camera.RemoveCommandBuffer(CameraEvent.AfterEverything, _commands);
+                _commands.Release();
+            }
+            if (_mesh != null) Destroy(_mesh);
+        }
+
+        private void Setup()
+        {
+            _camera = GetComponent<Camera>();
+            _mesh = new Mesh();
+            _mesh.MarkDynamic();
+            _commands = new CommandBuffer();
+            _camera.AddCommandBuffer(CameraEvent.AfterEverything, _commands);
+
+            _text = new TextGenerator();
+            _glyphs = new Il2CppSystem.Collections.Generic.List<UIVertex>();
+            _font = Font.GetDefault();
+            if (_font == null)
+                BossNotifierPlugin.LogAt(LogLevel.Warning, "No font available: markers will not be shown in scopes.");
+            else
+                BossNotifierPlugin.LogAt(LogLevel.Info, $"Scope markers ready (shader: {_font.material.shader.name})");
+        }
+
+        [HideFromIl2Cpp]
+        private void BuildMesh(List<BossMarkerInfo> markers, int width, int height)
+        {
+            _vertices.Clear();
+            _uvs.Clear();
+            _colors.Clear();
+            _triangles.Clear();
+
+            float scale = height / (1080f * PictureScreenShare);
+            var labels = new List<(string text, int size, float x, float y, Color color)>();
+
+            foreach (var marker in markers)
+            {
+                Vector3 view = _camera.WorldToViewportPoint(marker.MarkerObject.transform.position);
+                if (view.z <= 0f || view.x < 0f || view.x > 1f || view.y < 0f || view.y > 1f) continue;
+
+                int symbolSize = Mathf.Max(8, Mathf.RoundToInt(BossNotifierPlugin.fontSize.Value * 0.5f * scale * marker.Shrink));
+                int infoSize = Mathf.Max(8, Mathf.RoundToInt(16f * scale * marker.Shrink));
+                Color color = BossNotifierPlugin.GetMarkerColor(marker.GroupName);
+
+                float x = view.x * width;
+                float y = view.y * height;
+                labels.Add((BossNotifierPlugin.GetMarkerCharacter(marker.GroupName), symbolSize, x, y, color));
+                labels.Add((marker.InfoText, infoSize, x, y + LineHeight(symbolSize), color));
+            }
+
+            // Laying out text can rebuild the font texture and move every other character in it, so
+            // all text is laid out once before any of it is used.
+            foreach (var label in labels) Layout(label.text, label.size);
+
+            float outline = 2f * scale;
+            foreach (var label in labels)
+            {
+                if (!Layout(label.text, label.size)) continue;
+                _text.GetVertices(_glyphs);
+
+                var black = new Color(0f, 0f, 0f, label.color.a * 0.85f);
+                for (int dx = -1; dx <= 1; dx++)
+                    for (int dy = -1; dy <= 1; dy++)
+                        if (dx != 0 || dy != 0)
+                            AddGlyphs(label.x + dx * outline, label.y + dy * outline, black);
+                AddGlyphs(label.x, label.y, label.color);
+            }
+
+            _mesh.Clear();
+            if (_vertices.Count == 0) return;
+            _mesh.vertices = _vertices.ToArray();
+            _mesh.uv = _uvs.ToArray();
+            _mesh.colors32 = _colors.ToArray();
+            _mesh.triangles = _triangles.ToArray();
+        }
+
+        private static float LineHeight(int size) => size * 1.15f;
+
+        // Centred horizontally on the origin, with the last line sitting on it.
+        [HideFromIl2Cpp]
+        private bool Layout(string text, int size)
+        {
+            if (string.IsNullOrEmpty(text)) return false;
+
+            var settings = new TextGenerationSettings();
+            settings.font = _font;
+            settings.fontSize = size;
+            settings.fontStyle = FontStyle.Bold;
+            settings.color = Color.white;
+            settings.lineSpacing = 1f;
+            settings.scaleFactor = 1f;
+            settings.textAnchor = TextAnchor.LowerCenter;
+            settings.pivot = new Vector2(0.5f, 0f);
+            settings.generationExtents = new Vector2(1000f, 1000f);
+            settings.horizontalOverflow = HorizontalWrapMode.Overflow;
+            settings.verticalOverflow = VerticalWrapMode.Overflow;
+            settings.generateOutOfBounds = true;
+
+            // Not Populate: it skips the work when the text has not changed, even if the font texture has.
+            return _text.PopulateAlways(text, settings) == TextGenerationError.None;
+        }
+
+        [HideFromIl2Cpp]
+        private void AddGlyphs(float x, float y, Color color)
+        {
+            // The font shader does not convert vertex colours for linear rendering.
+            Color32 vertexColor = QualitySettings.activeColorSpace == ColorSpace.Linear ? color.linear : color;
+            int first = _vertices.Count;
+            int count = _glyphs.Count;
+            for (int i = 0; i < count; i++)
+            {
+                UIVertex glyph = _glyphs[i];
+                _vertices.Add(new Vector3(glyph.position.x + x, glyph.position.y + y, 0f));
+                _uvs.Add(new Vector2(glyph.uv0.x, glyph.uv0.y));
+                _colors.Add(vertexColor);
+            }
+            for (int i = first; i + 3 < first + count; i += 4)
+                _triangles.AddRange(new[] { i, i + 1, i + 2, i, i + 2, i + 3 });
+        }
     }
     #endregion
 
@@ -724,6 +911,7 @@ namespace BossNotifier
         private const float ResyncInterval = 2f;
         private float _nextResync;
         private Camera _mainCamera;
+        private ScopeMarkerOverlay _scopeOverlay;
         private float _raidStartNotifyAt = -1f;
 
         // Event handlers kept in fields so the exact same delegate is used for += and -=.
@@ -983,7 +1171,11 @@ namespace BossNotifier
         // Bots move during Update: placing markers afterwards keeps them from trailing a frame behind.
         public void LateUpdate()
         {
-            if (BossNotifierPlugin.enableMarkers.Value) UpdateAllMarkers();
+            if (BossNotifierPlugin.enableMarkers.Value)
+            {
+                UpdateAllMarkers();
+                AttachScopeOverlay();
+            }
         }
 
         // "Detected in your vicinity" with a range: fire once the boss is close enough.
@@ -1136,6 +1328,50 @@ namespace BossNotifier
             return size.y;
         }
 
+        [HideFromIl2Cpp]
+        internal List<BossMarkerInfo> VisibleMarkers()
+        {
+            var visible = new List<BossMarkerInfo>();
+            if (!BossNotifierPlugin.enableMarkers.Value) return visible;
+            foreach (var markerInfo in _bossMarkers.Values)
+                if (markerInfo.MarkerObject != null && markerInfo.MarkerObject.activeSelf) visible.Add(markerInfo);
+            return visible;
+        }
+
+        private void AttachScopeOverlay()
+        {
+            if (_scopeOverlay != null || !EFT.CameraControl.CameraManager.Exist) return;
+            Camera scopeCamera = EFT.CameraControl.CameraManager.Instance.OpticCameraManager?.Camera;
+            if (scopeCamera != null) _scopeOverlay = scopeCamera.gameObject.AddComponent<ScopeMarkerOverlay>();
+        }
+
+        // The scope lens as a circle in main camera pixels. False when no magnified scope is in use.
+        [HideFromIl2Cpp]
+        private bool TryGetLensCircle(out Vector2 center, out float radius)
+        {
+            center = default;
+            radius = 0f;
+            if (!EFT.CameraControl.CameraManager.Exist) return false;
+
+            var optics = EFT.CameraControl.CameraManager.Instance.OpticCameraManager;
+            if (optics == null || optics.Camera == null || !optics.Camera.isActiveAndEnabled) return false;
+
+            var sight = optics.CurrentOpticSight;
+            if (sight == null || sight._isLensHidden || sight.LensRenderer == null || sight.Mesh == null) return false;
+
+            Bounds bounds = sight.Mesh.bounds;
+            Transform lens = sight.LensRenderer.transform;
+            Vector3 size = Vector3.Scale(bounds.size, lens.lossyScale);
+            // The lens is a thin disc whose facing axis differs per scope model.
+            float worldRadius = Mathf.Max(Mathf.Abs(size.x), Mathf.Abs(size.y), Mathf.Abs(size.z)) / 2f;
+
+            Vector3 worldCenter = lens.TransformPoint(bounds.center);
+            center = _mainCamera.WorldToScreenPoint(worldCenter);
+            Vector2 edge = _mainCamera.WorldToScreenPoint(worldCenter + _mainCamera.transform.up * worldRadius);
+            radius = Vector2.Distance(center, edge);
+            return true;
+        }
+
         public void OnGUI()
         {
             if (Event.current == null || Event.current.type != EventType.Repaint) return;
@@ -1146,42 +1382,31 @@ namespace BossNotifier
 
             // Sizes are tuned for 1080p and scaled with the screen height.
             float uiScale = Screen.height / 1080f;
-            float maxDist = Mathf.Max(1f, BossNotifierPlugin.visibilityDistance.Value);
             // The camera may render below screen resolution (upscalers), so map its pixels to the screen.
             float sx = (float)Screen.width / Mathf.Max(1, _mainCamera.pixelWidth);
             float sy = (float)Screen.height / Mathf.Max(1, _mainCamera.pixelHeight);
 
-            bool showName = BossNotifierPlugin.showBossName.Value;
-            bool showDist = BossNotifierPlugin.showDistance.Value;
+            bool scoped = TryGetLensCircle(out Vector2 lensCenter, out float lensRadius);
 
-            foreach (var markerInfo in _bossMarkers.Values)
+            foreach (var markerInfo in VisibleMarkers())
             {
-                var obj = markerInfo.MarkerObject;
-                if (obj == null || !obj.activeSelf) continue;
-
-                Vector3 sp = _mainCamera.WorldToScreenPoint(obj.transform.position);
+                Vector3 sp = _mainCamera.WorldToScreenPoint(markerInfo.MarkerObject.transform.position);
                 if (sp.z <= 0f) continue; // behind the camera
+                // ScopeMarkerOverlay draws the markers seen through the lens.
+                if (scoped && Vector2.Distance(sp, lensCenter) <= lensRadius) continue;
 
                 float x = sp.x * sx;
                 float y = Screen.height - sp.y * sy;
 
-                // Farther markers get a bit smaller, never below 60% of the configured size.
-                float shrink = Mathf.Lerp(1f, 0.6f, Mathf.Clamp01(markerInfo.Distance / maxDist));
-                _symbolStyle.fontSize = Mathf.Max(8, Mathf.RoundToInt(BossNotifierPlugin.fontSize.Value * 0.5f * uiScale * shrink));
-                _infoStyle.fontSize = Mathf.Max(8, Mathf.RoundToInt(16f * uiScale * shrink));
+                _symbolStyle.fontSize = Mathf.Max(8, Mathf.RoundToInt(BossNotifierPlugin.fontSize.Value * 0.5f * uiScale * markerInfo.Shrink));
+                _infoStyle.fontSize = Mathf.Max(8, Mathf.RoundToInt(16f * uiScale * markerInfo.Shrink));
 
                 Color color = BossNotifierPlugin.GetMarkerColor(markerInfo.GroupName);
                 string symbol = BossNotifierPlugin.GetMarkerCharacter(markerInfo.GroupName);
 
-                string info;
-                if (showName && showDist) info = $"{markerInfo.BossName}\n{markerInfo.Distance:F0}m";
-                else if (showName) info = markerInfo.BossName;
-                else if (showDist) info = $"{markerInfo.Distance:F0}m";
-                else info = "";
-
                 // Symbol sits just above the head, the name/distance just above the symbol.
                 float symbolHeight = DrawLabel(x, y, symbol, _symbolStyle, color);
-                DrawLabel(x, y - symbolHeight + 2f * uiScale, info, _infoStyle, color);
+                DrawLabel(x, y - symbolHeight + 2f * uiScale, markerInfo.InfoText, _infoStyle, color);
             }
         }
         #endregion
@@ -1274,6 +1499,8 @@ namespace BossNotifier
             {
                 _gameWorld.OnPersonAdd -= _onPersonAdd;
             }
+
+            if (_scopeOverlay != null) Destroy(_scopeOverlay);
 
             foreach (var markerInfo in _bossMarkers.Values)
             {
