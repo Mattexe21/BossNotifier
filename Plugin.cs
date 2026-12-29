@@ -106,6 +106,7 @@ namespace BossNotifier
             { WildSpawnType.arenaFighterEvent, "Blood Hounds" },
             { WildSpawnType.crazyAssaultEvent, "Crazy Scavs" },
             { WildSpawnType.exUsec, "Rogues" },
+            { WildSpawnType.exUsecFree, "Rogues" },
             { WildSpawnType.bossKolontay, "Kollontay" },
             { WildSpawnType.bossPartisan, "Partisan" },
             // New in EFT 1.3.5
