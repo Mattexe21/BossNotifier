@@ -598,6 +598,11 @@ namespace BossNotifier
         // Detections waiting for the boss to come within the configured range.
         public static List<(string notifName, Player player)> pendingDetections = new List<(string, Player)>();
 
+        internal static void MarkSpawned(string name)
+        {
+            if (spawnedBosses.Add(name) && BossNotifierMono.Instance != null) BossNotifierMono.Instance.GenerateBossNotifications();
+        }
+
         [PatchPostfix]
         private static void PatchPostfix(BotBoss __instance)
         {
@@ -615,7 +620,7 @@ namespace BossNotifier
                 BossNotifierPlugin.LogAt(LogLevel.Info, $"{name} has spawned at {(int)p.x}, {(int)p.y}, {(int)p.z} on {Singleton<GameWorld>.Instance.LocationId}");
             }
 
-            spawnedBosses.Add(name);
+            MarkSpawned(name);
 
             // Fallback: register the boss if BossLocationSpawn.Init didn't (custom mod bosses spawned
             // dynamically, or bosses that spawn later in the raid).
@@ -812,6 +817,7 @@ namespace BossNotifier
                 CreateBossMarker(player, displayName ?? groupName, groupName);
                 player.OnPlayerDeadOrUnspawn += _onDeadOrUnspawn;
                 RegisterCustomBossInRaid(role, groupName);
+                BotBossPatch.MarkSpawned(groupName);
             }
             else if (BossNotifierPlugin.showGuardMarkers.Value && BossNotifierPlugin.IsGuard(role))
             {
@@ -1247,15 +1253,15 @@ namespace BossNotifier
             }
         }
 
-        private static string BuildMessage(string name, string location, bool isDead, bool isLocationUnlocked, bool showDetectedTick)
+        // A scheduled boss may never appear, so it is only "located" once its bot exists.
+        private static string BuildMessage(string name, string location, bool isDead, bool isLocationUnlocked, bool isDetected)
         {
             var lang = BossNotifierPlugin.Lang;
             if (isDead) return BossNotifierPlugin.Format(lang.eliminated, name);
 
-            string tick = showDetectedTick ? " ✓" : "";
-            if (!isLocationUnlocked || string.IsNullOrEmpty(location))
-                return BossNotifierPlugin.Format(lang.located, name) + tick;
-            return BossNotifierPlugin.Format(lang.locatedNear, name, location) + tick;
+            bool showLocation = isLocationUnlocked && !string.IsNullOrEmpty(location);
+            if (!isDetected) return BossNotifierPlugin.Format(showLocation ? lang.expectedNear : lang.expected, name, location);
+            return BossNotifierPlugin.Format(showLocation ? lang.locatedNear : lang.located, name, location) + " ✓";
         }
 
         private bool IsDay()
@@ -1288,6 +1294,7 @@ namespace BossNotifier
             BotBossPatch.spawnedBosses.Clear();
             BotBossPatch.deadBosses.Clear();
             BotBossPatch.vicinityNotificationsSent.Clear();
+            BotBossPatch.vicinityNotifications.Clear();
             BotBossPatch.pendingDetections.Clear();
             BossNotifierPlugin.groupSeenCount.Clear();
             BossNotifierPlugin.groupDeadCount.Clear();

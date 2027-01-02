@@ -1,5 +1,7 @@
 {
   "noBosses": "No Bosses Located",
+  "expected": "{name} might be in this raid.",
+  "expectedNear": "{name} might be in this raid, near {location}.",
   "located": "{name} {verb} been located.",
   "locatedNear": "{name} {verb} been located near {location}.",
   "eliminated": "{name} {verb} been eliminated. ☠",

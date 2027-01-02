@@ -6,7 +6,7 @@ A client mod that notifies you which bosses are present in your raid.
 
 ## Features
 
-- 🔔 Notification at raid start showing which bosses spawned
+- 🔔 Notification at raid start showing which bosses might be in the raid and which have already spawned
 - 📍 Shows boss spawn locations (if Intel Center unlocked), including custom boss groups from `custom_bosses.json`
 - ✓ Real-time detection when you get near a boss
 - 🌙 Cultist notifications only appear at night (7 PM - 7 AM)

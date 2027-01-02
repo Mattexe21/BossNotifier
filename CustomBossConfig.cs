@@ -29,6 +29,8 @@ namespace BossNotifier
     public class LangStrings
     {
         public string noBosses { get; set; } = "No Bosses Located";
+        public string expected { get; set; } = "{name} might be in this raid.";
+        public string expectedNear { get; set; } = "{name} might be in this raid, near {location}.";
         public string located { get; set; } = "{name} {verb} been located.";
         public string locatedNear { get; set; } = "{name} {verb} been located near {location}.";
         public string eliminated { get; set; } = "{name} {verb} been eliminated. ☠";
